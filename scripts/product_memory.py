@@ -634,19 +634,35 @@ def validate_outcome_links(plan: dict) -> dict[int, dict]:
     return links
 
 
-def task_records(task_id: int):
-    """Real task reports shared by plan acknowledgement and startup reading.
+def _pytest_tmp_path_cases(parent: Path, filenames: list[str]) -> Iterator[str]:
+    """Recognize the numbered directory directly named by a pytest current link."""
+    for name in filenames:
+        match = re.fullmatch(r"(test_\w{0,25})current", name)
+        if match is None:
+            continue
+        try:
+            target = (parent / name).readlink()
+        except OSError:
+            continue
+        prefix = match[1]
+        if (target.parent in (Path("."), parent.absolute())
+                and re.fullmatch(re.escape(prefix) + r"[0-9]+", target.name)):
+            yield target.name
 
-    test-runtime holds synthetic task instances, including deliberately broken
-    reports. Keep real nested evidence, but never require these fixture copies.
-    """
+
+def task_records(task_id: int) -> Iterator[Path]:
+    """Real task reports shared by plan acknowledgement and startup reading."""
     task_root = Path(installation().get("tasks_repo") or "") / "tasks"
     for directory in task_root.glob(f"{int(task_id)}-*"):
-        for path in directory.rglob("*"):
-            if (path.is_file() and ".runner" not in path.parts
-                    and "test-runtime" not in path.relative_to(directory).parts[:-1]
-                    and path.name in TASK_RECORD_NAMES):
-                yield path
+        if ".runner" in directory.parts:
+            continue
+        for parent, dirnames, filenames in directory.walk():
+            fixture_dirs = {"test-runtime", ".runner", *_pytest_tmp_path_cases(parent, filenames)}
+            dirnames[:] = [name for name in dirnames if name not in fixture_dirs]
+            for name in TASK_RECORD_NAMES.intersection(filenames):
+                path = parent / name
+                if path.is_file():
+                    yield path
 
 
 def publish_plan(plan: dict, base: Path | None = None,

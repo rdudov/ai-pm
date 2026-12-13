@@ -46,12 +46,47 @@ def test_task_records_keep_real_nested_and_unknown_directories(sources):
     assert set(memory.task_records(101)) == expected
 
 
-@pytest.mark.parametrize("fixture_parent", ["test-runtime", "evidence/test-runtime"])
+def pytest_case(tasks, workspace, *, relative_link=False):
+    base = tasks / workspace
+    case = base / "test_archive20"
+    case.mkdir(parents=True)
+    target = case.name if relative_link else case
+    (base / "test_archive2current").symlink_to(target, target_is_directory=True)
+    return str(case.relative_to(tasks))
+
+
+def test_task_records_require_a_direct_pytest_tmp_path_link(sources):
+    case = pytest_case(sources, "101-real/evidence/arbitrary-workspace", relative_link=True)
+    record(sources, f"{case}/findings.md", b"\xfffixture")
+    base = Path(case).parent
+    expected = {
+        record(sources, f"101-real/evidence/pytest-manual/findings.md"),
+        record(sources, f"{base}/manifest.json"),
+        record(sources, f"{base}/test_archive21/findings.md"),
+        record(sources, f"{base}/test_unknown0/verification.md"),
+        record(sources, f"{base}/test_dangling0/task.md"),
+        record(sources, f"{base}/test_foreign0/plan.md"),
+    }
+    (sources / base / "test_unknowncurrent").mkdir()
+    (sources / base / "test_danglingcurrent").symlink_to("test_dangling1")
+    foreign = record(sources, "102-other/test_foreign0/findings.md")
+    (sources / base / "test_foreigncurrent").symlink_to(foreign.parent)
+    (sources / base / "test_chaincurrent").symlink_to("test_chain0")
+    (sources / base / "test_chain0").symlink_to("test_foreign0")
+    expected.add(record(sources, f"{base}/test_chain1/progress.json"))
+    assert set(memory.task_records(101)) == expected
+
+
+@pytest.mark.parametrize("workspace", ["test-runtime", "evidence/test-runtime",
+                                      "evidence/with arbitrary name"])
 @pytest.mark.parametrize("task_scope", ["outcome_links", "unread_tasks"])
 def test_post_cursor_excludes_non_utf8_fixtures_and_preserves_source_identity(
-        sources, fixture_parent, task_scope):
+        sources, workspace, task_scope):
+    fixture_parent = (pytest_case(sources, f"101-real/{workspace}")
+                      if workspace == "evidence/with arbitrary name"
+                      else f"101-real/{workspace}/case")
     for name in memory.TASK_RECORD_NAMES:
-        record(sources, f"101-real/{fixture_parent}/case/{name}", b"\xfffixture")
+        record(sources, f"{fixture_parent}/{name}", b"\xfffixture")
     expected = [record(sources, f"101-real/{name}", "текст отчёта".encode())
                 for name in ("task.md", "evidence/nested/findings.md",
                              "deliverables/manifest.json", "evidence/unclassified/status.json")]
@@ -75,6 +110,7 @@ def test_post_cursor_excludes_non_utf8_fixtures_and_preserves_source_identity(
 
 
 @pytest.mark.parametrize("relative", ["findings.md", "evidence/nested/findings.md",
+                                     "evidence/pytest-suite/test_unconfirmed0/findings.md",
                                      "evidence/unclassified/manifest.json"])
 def test_post_cursor_still_refuses_non_utf8_required_report(sources, relative):
     required = record(sources, f"101-real/{relative}", b"\xfffixture")
@@ -87,9 +123,12 @@ def test_post_cursor_still_refuses_non_utf8_required_report(sources, relative):
     assert plan["read_through"] == BOUNDARY
 
 
-def test_plan_retention_uses_only_real_unread_records(sources):
+@pytest.mark.parametrize("workspace", ["test-runtime", "pytest-suite"])
+def test_plan_retention_uses_only_real_unread_records(sources, workspace):
     record(sources, "101-real/findings.md", stamp=STAMP - 1)
-    record(sources, "101-real/evidence/test-runtime/case/findings.md", b"\xfffixture")
+    fixture_parent = (pytest_case(sources, f"101-real/evidence/{workspace}")
+                      if workspace == "pytest-suite" else "101-real/evidence/test-runtime/case")
+    record(sources, f"{fixture_parent}/findings.md", b"\xfffixture")
     fresh = record(sources, "102-real/evidence/nested/findings.md")
     record(sources, "102-real/test-runtime/case/findings.md", b"\xfffixture")
     memory.publish_plan({"read_through": "2026-10-25T00:00:00+00:00",
