@@ -468,7 +468,7 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
                               in enumerate(command) if item == "--add-dir"], shelf)
         # Where this product owner is installed, not where one server keeps it.
         self.assertEqual(codex[codex.index("-C") + 1], str(router.HOME))
-        self.assertEqual(codex[codex.index("--model") + 1], "gpt-6.1-sol")
+        self.assertEqual(codex[codex.index("--model") + 1], "gpt-6.3-astra")
 
     def test_legacy_claude_exec_starts_codex_in_the_owner_checkout(self):
         with mock.patch("claude_product_owner.os.execvpe", side_effect=RuntimeError("exec boundary")) as execute, self.assertRaisesRegex(RuntimeError, "exec boundary"):
