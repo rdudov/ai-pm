@@ -282,7 +282,7 @@ def read_json(path: Path) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def query_tasks(args: list[str], limit: int | None = 60) -> list[dict]:
+def query_tasks(args: list[str], limit: int | None = 60, *, strict: bool = False) -> list[dict]:
     # An unobservable task system is not an empty one, and the board may not
     # show «задач нет» when the truth is «спросить некого»: the same rule the
     # durable content root already follows.
@@ -299,11 +299,18 @@ def query_tasks(args: list[str], limit: int | None = 60) -> list[dict]:
         capture_output=True, text=True, cwd=REPO,
     )
     if out.returncode != 0:
+        if strict:
+            raise ContractError(f"каталог задач недоступен: код {out.returncode}: {out.stderr}")
         return []
     try:
         payload = json.loads(out.stdout)
     except json.JSONDecodeError:
+        if strict:
+            raise ContractError("каталог задач вернул повреждённый JSON")
         return []
+    if strict and not (isinstance(payload, list) or
+                       isinstance(payload, dict) and isinstance(payload.get("tasks"), list)):
+        raise ContractError("каталог задач не содержит полный список tasks")
     return payload if isinstance(payload, list) else payload.get("tasks", [])
 
 

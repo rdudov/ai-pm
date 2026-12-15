@@ -159,6 +159,7 @@ class DailyStandupRendering(unittest.TestCase):
                     mock.patch.object(daily.product_memory, "installation", return_value={
                         "threads": {"demo": {"title": "Demo"}}}), \
                     mock.patch.object(daily.startup_context, "packet", return_value=value), \
+                    mock.patch.object(daily.standup_activity, "collect", return_value=None), \
                     mock.patch.object(daily, "sent_today", return_value=False), \
                     mock.patch.object(daily, "compose", return_value=copy.deepcopy(SAMPLE)) as compose, \
                     mock.patch.object(thread_tick, "MAIL_TO", "user@example.test"), \
