@@ -108,7 +108,22 @@ def test_product_receipt_includes_old_task_and_validates_actual_proof(runtime):
     checkpoint = runtime[0] / 'state' / 'alpha.json'
     checkpoint.write_text(json.dumps({'task_news': {'tasks': {'1': {'last_outcome': receipt}}}}))
     value = activity.collect(NOW, 'UTC')
-    assert value['candidates'][0]['receipts'][0]['proof']['source'] == str(proof)
+    units = activity.assessment_units(value)
+    checked = next(unit for unit in units.values() if unit.get('primary_source') == str(proof))
+    assert checked['required_sources'] == [str(proof)]
+    assert checked['checks'] == [{'at': NOW.isoformat(), 'checkpoint': str(checkpoint), 'direction': 'alpha'}]
+    complete = document(value)
+    activity.validate(complete, value)
+    root_only = copy.deepcopy(complete)
+    root_only['activity_assessments'] = [row for row in complete['activity_assessments'] if row['id'] == '1']
+    root_only['daily_results'] = [row for row in complete['daily_results'] if row['result_ids'] == ['1/1']]
+    with pytest.raises(ValueError, match='Каждый кандидат'):
+        activity.validate(root_only, value)
+    unread = copy.deepcopy(complete)
+    next(row for row in unread['activity_assessments'] if row['id'] == checked['id'])['evidence'] = [
+        {'source': str(directory/'findings.md'), 'quote': 'findings.md'}]
+    with pytest.raises(ValueError, match='первичных оснований'):
+        activity.validate(unread, value)
     proof.write_text('different bytes')
     with pytest.raises(ValueError, match='квитанции изменился'):
         activity.collect(NOW, 'UTC')
@@ -310,10 +325,53 @@ def test_manual_product_check_without_run_receipt_or_root_touch_is_candidate(run
     nested = directory/'product-owner'/'installed'
     nested.mkdir(parents=True)
     proof=nested/'acceptance.json';proof.write_text('{"at":"2026-12-15T07:00:00+00:00","result":"checked"}')
+    # An in-place write leaves an existing directory's mtime unchanged.
+    stale = (NOW-timedelta(days=20)).timestamp()
+    os.utime(nested, (stale, stale))
+    os.utime(nested.parent, (stale, stale))
     value = activity.collect(NOW,'UTC')
     assert [row['id'] for row in value['candidates']] == ['1']
     assert value['candidates'][0]['product_records']['directories'] == [
         {'directory':str(nested),'files':[{'name':'acceptance.json'}]}]
+    # A touch still asks the composer for a decision; freshness proves no work.
+    proof.write_text('{}')
+    inventory = activity.collect(NOW, 'UTC')
+    value = document(inventory, 'no_change')
+    value['quiet'] = True
+    activity.validate(value, inventory)
+    assert not value['daily_results']
+
+
+def test_goal_and_receipt_share_one_primary_assessment_with_all_checkpoints(runtime):
+    directory = task(runtime, 1, NOW-timedelta(days=20))
+    proof = directory/'checked.json'; proof.write_text('{"result":"checked"}')
+    goal_root = product_goal.root(); goal_root.mkdir()
+    (goal_root/'01.json').write_text(json.dumps({'id':'01','thread':'alpha','main_task':1,
+        'waiting':{'at':NOW.isoformat(),'src':str(proof)}}))
+    receipt = {'outcome':{'checked_at':NOW.isoformat(),'source':str(proof),
+        'sha256':activity.source(proof)['sha256']}}
+    (runtime[0]/'state'/'alpha.json').write_text(json.dumps({'task_news':{'tasks':{'1':{
+        'last_outcome':receipt,'handled_pending':{'event':receipt}}}}}))
+    inventory = activity.collect(NOW, 'UTC')
+    units = [u for u in activity.assessment_units(inventory).values() if u.get('primary_source') == str(proof)]
+    assert len(units) == 1 and len(units[0]['checks']) == 1
+    assert len(units[0]['sources']) == 2  # goal context and its primary proof
+    activity.validate(document(inventory), inventory)
+
+
+def test_receipt_goal_race_keeps_both_digests_so_compaction_refuses(runtime, monkeypatch):
+    directory = task(runtime, 1)
+    proof = directory/'checked.json'; proof.write_text('{"result":"checked"}')
+    receipt = {'outcome':{'checked_at':NOW.isoformat(),'source':str(proof),
+        'sha256':activity.source(proof)['sha256']}}
+    (runtime[0]/'state'/'alpha.json').write_text(json.dumps({'task_news':{'tasks':{'1':{
+        'last_outcome':receipt}}}}))
+    def raced(*args):
+        proof.write_text('{"result":"changed during collection"}')
+        return {'1':[{'id':'1:goal','primary_source':str(proof),'sources':[activity.source(proof)]}]}
+    monkeypatch.setattr(activity, 'goal_observations', raced)
+    with pytest.raises(ValueError, match='изменился во время сбора'):
+        activity.collect(NOW, 'UTC')
 
 
 def test_current_closed_and_addressed_history_sources_survive_stale_roots(runtime, monkeypatch):

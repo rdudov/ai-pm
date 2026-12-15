@@ -190,7 +190,7 @@ def goal_observations(start: datetime, tasks: dict, directions: dict) -> dict:
 
 
 def assessment_units(inventory: dict) -> dict:
-    """One task-root reading plus every independently addressed goal source."""
+    """One root reading plus every distinct goal/checkpoint primary source."""
     result = {}
     references = {item["id"]: {**{key: value for key, value in item.items() if key not in {"id", "name"}},
                                "source": str(Path(group["directory"]) / item["name"])}
@@ -241,6 +241,25 @@ def compact_sources(inventory: dict) -> None:
         [{**ref, "id": ids[path]} for path, ref in refs.items()]) if refs else {}
 
 
+def receipt_observations(observations: dict, receipts: dict) -> None:
+    """Merge checkpoint proofs into the same address-owned assessment set."""
+    for key, checks in receipts.items():
+        units = observations.setdefault(key, [])
+        for check in checks:
+            proof = check["proof"]
+            address = proof["source"]
+            unit = next((item for item in units if item.get("primary_source") == address), None)
+            if unit is None:
+                unit = {"id": key + ":" + hashlib.sha256(address.encode()).hexdigest()[:16],
+                        "primary_source": address, "sources": [proof]}
+                units.append(unit)
+            if proof not in unit["sources"]:
+                unit["sources"].append(proof)  # compact_sources rejects conflicting bytes
+            receipt = {field: check[field] for field in ("at", "checkpoint", "direction")}
+            if receipt not in unit.setdefault("checks", []):
+                unit["checks"].append(receipt)
+
+
 def collect(moment: datetime, zone: str) -> dict:
     import process_map_state as observer
     import task_news
@@ -285,6 +304,7 @@ def collect(moment: datetime, zone: str) -> dict:
                                                          "direction": name, "proof": proof})
 
     observations = goal_observations(start, tasks, config)
+    receipt_observations(observations, receipts)
     candidates = []
     for key, (task, directory) in tasks.items():
         paths = [directory / name for name in REPORTS if (directory / name).exists()]
@@ -296,8 +316,7 @@ def collect(moment: datetime, zone: str) -> dict:
         if product_dir.is_dir():
             entries = list(product_dir.iterdir())
             for entry in list(entries):
-                if (entry.is_dir() and not entry.is_symlink()
-                        and entry.stat().st_mtime > start.timestamp()):
+                if entry.is_dir() and not entry.is_symlink():
                     entries.extend(entry.iterdir())
             product_records = [{"source": str(entry)}
                                for entry in entries if entry.is_file()
@@ -312,8 +331,6 @@ def collect(moment: datetime, zone: str) -> dict:
         originals = {str(path): source(path) for path in paths}
         if str(directory / "task.md") not in originals:
             raise ValueError(f"Нет первичной постановки {directory / 'task.md'}")
-        for receipt in receipts.get(key, []):
-            originals[receipt["proof"]["source"]] = receipt["proof"]
         events, cursors = [], {}
         for _ in range(MAX_FACT_PAGES):
             page = task_news.engine_facts(directory, cursors)
@@ -336,8 +353,7 @@ def collect(moment: datetime, zone: str) -> dict:
         candidates.append({"id": key, "title": task["title"], "projects": task.get("projects", []),
                            "sources": list(originals.values()), "events": events,
                            "product_records": startup_context.compact_records(product_records) if product_records else {},
-                           "observations": observations.get(key, []),
-                           "receipts": receipts.get(key, [])})
+                           "observations": observations.get(key, [])})
     result = {"window": {"start": start.isoformat(), "end": end.isoformat(),
                          "timezone": zone, "interval": "(start,end]"},
               "directions": {name: {field: value.get(field, []) for field in
