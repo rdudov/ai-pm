@@ -6,6 +6,7 @@ assessment is bound to source bytes and to the visible results before delivery.
 """
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -30,6 +31,10 @@ MAX_SOURCE_BYTES = 2_000_000
 MAX_FACT_PAGES = 32
 
 
+class SourceUnavailable(ValueError):
+    """This inventory cannot support the assessment."""
+
+
 def instant(value: str) -> datetime:
     value = datetime.fromisoformat(value)
     if value.tzinfo is None:
@@ -37,19 +42,21 @@ def instant(value: str) -> datetime:
     return value
 
 
-def read_source(path: Path) -> bytes:
-    """Full bounded file, or an exact byte-addressed journal record."""
+def read_source(path: Path, *, prefix_bytes: int | None = None) -> bytes:
+    """Read a whole bounded file or an exact byte range."""
     filename, marker, span = str(path).partition("#bytes=")
     try:
-        offset, length = (map(int, span.split(",")) if marker else (0, MAX_SOURCE_BYTES + 1))
-        if offset < 0 or length < 1 or (marker and length > MAX_SOURCE_BYTES):
+        offset, length = (map(int, span.split(",")) if marker else (0, prefix_bytes))
+        if offset < 0 or (marker and (prefix_bytes is not None or length == 0)):
             raise ValueError("неверный байтовый адрес источника")
+        if length is not None and not 0 <= length <= MAX_SOURCE_BYTES:
+            raise ValueError("неверная длина диапазона источника")
         with Path(filename).open("rb") as handle:
             handle.seek(offset)
-            raw = handle.read(length)
+            raw = handle.read(MAX_SOURCE_BYTES + 1 if length is None else length)
         if len(raw) > MAX_SOURCE_BYTES:
             raise ValueError("источник превышает предел чтения 2000000 байт")
-        if marker and len(raw) != length:
+        if length is not None and len(raw) != length:
             raise ValueError("неполная запись источника")
         return raw
     except (OSError, ValueError) as error:
@@ -58,14 +65,44 @@ def read_source(path: Path) -> bytes:
 
 def source(path: Path, *, quote: str | None = None) -> dict:
     raw = read_source(path)
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeError as error:
-        raise startup_context.InputLimitError(f"не прочитан источник суток {path}: {error}") from error
+    text = source_text(path, raw)
     if quote is not None and quote not in text:
         raise ValueError(f"Цитата отсутствует в источнике {path}")
     return {"source": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
             "bytes": len(raw), "chars": len(text)}
+
+
+def source_text(path: Path, raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError as error:
+        raise startup_context.InputLimitError(f"не прочитан источник суток {path}: {error}") from error
+
+
+def read_inventory_source(path: Path, size: int, sha256: str) -> str:
+    """Open the inventoried bytes for both composition and citation checks."""
+    if not 0 <= size <= MAX_SOURCE_BYTES or re.fullmatch(r"[a-f0-9]{64}", sha256) is None:
+        raise startup_context.InputLimitError(f"Неверный размер или SHA256 источника суток: {path}")
+    if "#bytes=" in str(path):
+        raw = read_source(path)
+    elif path.suffix == ".json" and path.parent.resolve() == product_goal.root().resolve():
+        raw = read_source(path)
+        if hashlib.sha256(raw).hexdigest() != sha256:
+            # The owner archives a complete predecessor before publishing its
+            # replacement. Require a readable current record of the same goal.
+            try:
+                current = json.loads(source_text(path, raw))
+                if not isinstance(current, dict) or current.get("id") != path.stem:
+                    raise ValueError("адрес цели не совпадает с записью")
+            except ValueError as error:
+                raise startup_context.InputLimitError(f"Повреждена текущая цель {path}: {error}") from error
+            history = product_goal.root() / "history" / path.stem
+            raw = read_source(product_memory.archive_address(path, history, sha256))
+    else:
+        raw = read_source(path, prefix_bytes=size)
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha256:
+        raise startup_context.InputLimitError(f"Не совпадают байты описи суток: {path}")
+    return source_text(path, raw)
 
 
 def goal_journal(start: datetime):
@@ -472,7 +509,7 @@ def validate(data: dict, inventory: dict) -> None:
         if not isinstance(row.get("reason"), str) or not row["reason"].strip():
             raise ValueError("Каждая оценка требует объяснение по первичным фактам")
         if disposition == "insufficient":
-            raise ValueError(f"Неполные источники задачи {row['id']}: {row['reason']}")
+            raise SourceUnavailable(f"Неполные источники задачи {row['id']}: {row['reason']}")
         if disposition == "result":
             confirmed.add(row["id"])
             if not isinstance(row.get("results"), list) or not row["results"]:
@@ -522,8 +559,14 @@ def validate(data: dict, inventory: dict) -> None:
                 observed = source(resolved, quote=quote)
                 if citation.get("sha256") != observed["sha256"]:
                     raise ValueError("Дополнительное основание изменилось или SHA256 неверен")
-            elif source(Path(path), quote=quote) != originals[path]:
-                raise ValueError(f"Источник суток изменился во время сборки: {path}")
+            else:
+                ref = originals[path]
+                try:
+                    text = read_inventory_source(Path(path), ref["bytes"], ref["sha256"])
+                except startup_context.InputLimitError as error:
+                    raise SourceUnavailable(str(error)) from error
+                if quote not in text:
+                    raise ValueError(f"Цитата отсутствует в байтах описи суток: {path}")
     if any(key not in confirmed for key in duplicates):
         raise ValueError("Повтор требует ссылку на подтверждённую работу этой выборки")
     visible = []
@@ -548,3 +591,16 @@ def validate(data: dict, inventory: dict) -> None:
         raise ValueError("Каждый подтверждённый результат суток должен быть виден ровно один раз")
     if confirmed and data.get("quiet"):
         raise ValueError("Тихий день скрывает подтверждённые результаты")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Открыть точные байты источников из описи оперативки")
+    parser.add_argument("--source", action="append", nargs=3, required=True,
+                        metavar=("PATH", "BYTES", "SHA256"))
+    for path, size, sha256 in parser.parse_args().source:
+        text = read_inventory_source(Path(path), int(size), sha256)
+        print(json.dumps({"source": path, "text": text}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
