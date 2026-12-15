@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
@@ -103,6 +105,80 @@ def read_inventory_source(path: Path, size: int, sha256: str) -> str:
     if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha256:
         raise startup_context.InputLimitError(f"Не совпадают байты описи суток: {path}")
     return source_text(path, raw)
+
+
+def additional_source(path: Path, roots: list[Path]) -> Path:
+    resolved = path.resolve(strict=True)
+    allowed = next((base for base in roots if resolved.is_relative_to(base)), None)
+    if (allowed is None
+            or any(part in {".runner", "test-runtime", "source", ".git"}
+                   for part in resolved.relative_to(allowed).parts)
+            or resolved.suffix not in {".md", ".json", ".jsonl", ".txt"}):
+        raise ValueError("Дополнительное основание требует адрес внутри задачи и точный SHA256")
+    return resolved
+
+
+def cites_gmail_id(text: str, message_id: str) -> bool:
+    # Match the formal identifier whole, rather than a prefix of another id.
+    return bool(re.search(rf"(?<![A-Za-z0-9_-]){re.escape(message_id)}(?![A-Za-z0-9_-])", text))
+
+
+def gmail_receipt(message_id: str) -> dict:
+    import thread_tick
+
+    if not isinstance(message_id, str) or re.fullmatch(r"[A-Za-z0-9_-]+", message_id) is None:
+        raise ValueError("Неверный идентификатор квитанции Gmail")
+    fallback = product_memory.tasks_repo() / ".state/gmail/product-owner/sent"
+    store = Path(os.environ.get("GMAIL_SENT_DIR") or fallback).expanduser().resolve()
+    path = store / message_id / "metadata.json"
+    primary = thread_tick.STATE_DIR.parent.resolve() / "standup-gmail-headers" / f"{message_id}.json"
+    try:
+        if any(p.resolve(strict=True) != p or not p.is_file() for p in (path, primary)):
+            raise ValueError("Неверный адрес квитанции Gmail")
+        raw = read_source(path)
+        metadata = json.loads(raw)
+        primary_raw = read_source(primary)
+        message = json.loads(primary_raw)
+        if (not isinstance(metadata, dict) or metadata.get("message_id") != message_id
+                or not all(isinstance(metadata.get(key), str) and metadata[key].strip()
+                           for key in ("thread_id", "rfc_message_id", "from"))
+                or message["id"] != message_id or message["threadId"] != metadata["thread_id"]
+                or not isinstance(message["labelIds"], list) or "SENT" not in message["labelIds"]):
+            raise ValueError("Не подтверждена идентичность отправленного письма")
+        # The local mirror may contain a fallback or a retained Date. Only the
+        # product owner's addressed Gmail metadata response can date this send.
+        headers = message["payload"]["headers"]
+        if not isinstance(headers, list):
+            raise ValueError("Нет исходных заголовков отправленного письма")
+        identity = {"message-id": metadata["rfc_message_id"], "from": metadata["from"]}
+        for name, value in identity.items():
+            if [h["value"] for h in headers if h["name"].lower() == name] != [value]:
+                raise ValueError("Не совпадают исходные заголовки отправленного письма")
+        date_header, = [h["value"] for h in headers if h["name"].lower() == "date"]
+        date = parsedate_to_datetime(date_header)
+        if date.tzinfo is None:
+            raise ValueError("Дата Gmail требует явный часовой пояс")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError) as error:
+        raise SourceUnavailable(f"Нет подтверждённого исходного Date отправленного письма Gmail {message_id}") from error
+    return {"receipt": {"message_id": message_id, "source": str(path),
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "date_source": str(primary), "date_sha256": hashlib.sha256(primary_raw).hexdigest()},
+            "at": date.astimezone(timezone.utc).isoformat()}
+
+
+def validate_gmail_delivery(result: dict, root: Path) -> None:
+    reported = result["gmail_receipt"]
+    message_id = reported.get("message_id") if isinstance(reported, dict) else None
+    if not isinstance(message_id, str) or not message_id:
+        raise ValueError("Квитанция Gmail требует цитату подтверждения этой доставки из задачи")
+    proof = next((Path(item["source"]) for item in result["evidence"]
+                  if Path(item["source"]).is_relative_to(root) and cites_gmail_id(item["quote"], message_id)), None)
+    if proof is None:
+        raise ValueError("Квитанция Gmail требует цитату подтверждения этой доставки из задачи")
+    additional_source(proof, [root])
+    actual = gmail_receipt(message_id)
+    if reported != actual["receipt"] or instant(result["at"]) != instant(actual["at"]):
+        raise ValueError("Дата или байты квитанции Gmail не совпадают с доставкой")
 
 
 def goal_journal(start: datetime):
@@ -523,6 +599,7 @@ def validate(data: dict, inventory: dict) -> None:
         if not isinstance(row.get("evidence"), list) or not row["evidence"]:
             raise ValueError("Оценка без прочитанного первичного источника")
         required = set(candidates[row["id"]]["required_sources"])
+        root = Path(candidates[row["id"]]["root"])
         if not required.issubset({citation["source"] for citation in row["evidence"]}):
             raise ValueError("Оценка требует чтение и цитаты полных findings/verification и первичных оснований")
         citations = list(row["evidence"])
@@ -546,16 +623,9 @@ def validate(data: dict, inventory: dict) -> None:
             if path not in originals:
                 # Addressable follow-up proof, not recursive discovery. A
                 # returned digest binds the exact bytes opened by the model.
-                root = Path(candidates[row["id"]]["root"])
-                resolved = Path(path).resolve(strict=True)
                 history = candidates[row["id"]].get("history")
                 roots = [root] + ([Path(history).resolve()] if history else [])
-                allowed = next((base for base in roots if resolved.is_relative_to(base)), None)
-                if (allowed is None
-                        or any(part in {".runner", "test-runtime", "source", ".git"}
-                               for part in resolved.relative_to(allowed).parts)
-                        or resolved.suffix not in {".md", ".json", ".jsonl", ".txt"}):
-                    raise ValueError("Дополнительное основание требует адрес внутри задачи и точный SHA256")
+                resolved = additional_source(Path(path), roots)
                 observed = source(resolved, quote=quote)
                 if citation.get("sha256") != observed["sha256"]:
                     raise ValueError("Дополнительное основание изменилось или SHA256 неверен")
@@ -567,6 +637,9 @@ def validate(data: dict, inventory: dict) -> None:
                     raise SourceUnavailable(str(error)) from error
                 if quote not in text:
                     raise ValueError(f"Цитата отсутствует в байтах описи суток: {path}")
+        for result in row.get("results", []):
+            if "gmail_receipt" in result:
+                validate_gmail_delivery(result, root)
     if any(key not in confirmed for key in duplicates):
         raise ValueError("Повтор требует ссылку на подтверждённую работу этой выборки")
     visible = []
@@ -595,9 +668,23 @@ def validate(data: dict, inventory: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Открыть точные байты источников из описи оперативки")
-    parser.add_argument("--source", action="append", nargs=3, required=True,
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--source", action="append", nargs=3,
                         metavar=("PATH", "BYTES", "SHA256"))
-    for path, size, sha256 in parser.parse_args().source:
+    mode.add_argument("--gmail-receipt", nargs=5,
+                      metavar=("TASK", "PROOF", "BYTES", "SHA256", "MESSAGE_ID"))
+    args = parser.parse_args()
+    if args.gmail_receipt:
+        task, proof, size, sha256, message_id = args.gmail_receipt
+        root = Path(task).resolve(strict=True)
+        if root.parent != (product_memory.tasks_repo() / "tasks").resolve():
+            raise ValueError("Квитанция Gmail требует каталог задачи")
+        path = additional_source(Path(proof), [root])
+        if not cites_gmail_id(read_inventory_source(path, int(size), sha256), message_id):
+            raise ValueError("Цитируемый отчёт задачи не содержит идентификатор письма")
+        print(json.dumps(gmail_receipt(message_id), ensure_ascii=False))
+        return
+    for path, size, sha256 in args.source:
         text = read_inventory_source(Path(path), int(size), sha256)
         print(json.dumps({"source": path, "text": text}, ensure_ascii=False))
 

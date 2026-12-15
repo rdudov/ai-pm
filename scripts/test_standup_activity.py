@@ -7,6 +7,7 @@ from email.parser import BytesParser
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from unittest import mock
 
@@ -191,6 +192,116 @@ def test_actual_action_dates_obey_one_absolute_window(runtime, offset, accepted)
     else:
         with pytest.raises(ValueError, match='вне общего окна'):
             activity.validate(value, inventory)
+
+
+def test_gmail_delivery_is_bound_to_the_task_proof_and_receipt_date(runtime, monkeypatch):
+    root = task(runtime, 1)
+    message_id = "fixture-message-id"
+    proof = root / "verification.md"
+    proof.write_text(f"Вложение проверено позже. Квитанция отправки {message_id}.\n")
+    store = runtime[0] / "sent"
+    monkeypatch.setenv("GMAIL_SENT_DIR", str(store))
+    path = store / message_id / "metadata.json"
+    path.parent.mkdir(parents=True)
+    metadata = {"message_id": message_id, "thread_id": "thread1", "rfc_message_id": "<message@example.test>",
+                "from": "sender@example.test", "date": "Tue, 15 Dec 2026 08:00:00 +0000"}
+    path.write_text(json.dumps(metadata))
+    primary_path = thread_tick.STATE_DIR.parent / "standup-gmail-headers" / f"{message_id}.json"
+    primary_path.parent.mkdir()
+    headers = [{"name": "Message-ID", "value": metadata["rfc_message_id"]},
+               {"name": "From", "value": metadata["from"]}]
+    captured = {"id": message_id, "threadId": metadata["thread_id"], "labelIds": ["SENT"],
+                "payload": {"headers": headers}}
+    with pytest.raises(activity.SourceUnavailable, match="исходного Date"):
+        activity.gmail_receipt(message_id)
+    primary_path.write_text(json.dumps(captured))
+    with pytest.raises(activity.SourceUnavailable, match="исходного Date"):
+        activity.gmail_receipt(message_id)
+    headers.append({"name": "Date", "value": "Mon, 14 Dec 2026 23:00:00 -0800"})
+    primary_path.write_text(json.dumps(captured))
+    inventory = activity.collect(NOW, "UTC")
+    value = document(inventory)
+    result = value["activity_assessments"][0]["results"][0]
+    primary = activity.gmail_receipt(message_id)
+    assert primary["at"] == NOW.isoformat()
+    result["gmail_receipt"] = primary["receipt"]
+    activity.validate(value, inventory)
+
+    primary_path.write_text(json.dumps(captured) + "\n")
+    with pytest.raises(ValueError, match="Дата или байты"):
+        activity.validate(value, inventory)
+    primary_path.write_text(json.dumps(captured))
+    for changed in ({"id": "foreign"}, {"threadId": "foreign"}, {"labelIds": ["INBOX"]},
+                    {"payload": {"headers": headers + [headers[-1]]}},
+                    {"payload": {"headers": headers[:-1] + [{"name": "Date", "value": "15 Dec 2026 07:00:00 -0000"}]}},
+                    {"payload": {"headers": headers[1:]}},
+                    {"payload": {"headers": headers[:1] + headers[2:]}}):
+        primary_path.write_text(json.dumps({**captured, **changed}))
+        with pytest.raises(activity.SourceUnavailable, match="исходного Date"):
+            activity.validate(value, inventory)
+    primary_path.write_text(json.dumps(captured))
+
+    result["at"] = (NOW - timedelta(seconds=1)).isoformat()
+    with pytest.raises(ValueError, match="Дата или байты"):
+        activity.validate(value, inventory)
+    result["at"] = primary["at"]
+    with pytest.raises(ValueError, match="вне общего окна"):
+        activity.validate(value, {**inventory, "window": {**inventory["window"],
+                          "start": NOW.isoformat(), "end": (NOW + timedelta(days=1)).isoformat()}})
+
+    evidence = result["evidence"]
+    result["evidence"] = [citation for citation in evidence if citation["source"] != str(proof)]
+    with pytest.raises(ValueError, match="цитату подтверждения"):
+        activity.validate(value, inventory)
+    result["evidence"] = evidence
+    path.write_text(json.dumps({**metadata, "message_id": "foreign"}))
+    with pytest.raises(activity.SourceUnavailable):
+        activity.validate(value, inventory)
+    path.write_text(json.dumps({**metadata, "from": ""}))
+    with pytest.raises(activity.SourceUnavailable):
+        activity.validate(value, inventory)
+
+
+@pytest.mark.parametrize("second", ["valid", "stale", "partial", "tampered", "symlink", "incomplete"])
+def test_composer_reads_only_the_current_receipted_complete_file(runtime, monkeypatch, second):
+    task(runtime, 1)
+    inventory = activity.collect(NOW, "UTC")
+    answer = document(inventory)
+    complete = json.dumps(answer, ensure_ascii=False).encode()
+    calls = []
+
+    def engine(command, *, input, **kwargs):
+        path = Path(json.loads(re.search(r'в ("[^"\n]*/response\.json")', input)[1]))
+        attempt = re.search(r'"standup_attempt": "([a-f0-9]{64})"', input)[1]
+        calls.append((path, attempt))
+        if len(calls) == 1:
+            path.write_bytes(complete)
+            return subprocess.CompletedProcess(command, 0, str(path), "")
+        previous, previous_attempt = calls[0]
+        assert path != previous and not previous.exists() and attempt != previous_attempt
+        blob = b"\n" * 1_000_000 + complete
+        if second == "partial":
+            blob = blob[:-1]
+        elif second == "incomplete":
+            blob = json.dumps({**answer, "daily_results": []}).encode()
+        if second == "symlink":
+            other = runtime[0] / "other.json"
+            other.write_bytes(blob)
+            path.symlink_to(other)
+        else:
+            path.write_bytes(blob + b"\n" if second == "tampered" else blob)
+        receipt = {"standup_attempt": previous_attempt if second == "stale" else attempt,
+                   "sha256": hashlib.sha256(blob).hexdigest()}
+        return subprocess.CompletedProcess(command, 0, json.dumps(receipt), "")
+
+    monkeypatch.setattr(daily.subprocess, "run", engine)
+    packet = {"daily_activity": inventory}
+    if second == "valid":
+        assert daily.compose(packet, "2026-12-15") == answer
+    else:
+        with pytest.raises(ValueError):
+            daily.compose(packet, "2026-12-15")
+    assert len(calls) == 2 and not any(path.parent.exists() for path, _ in calls)
 
 
 def test_changed_sources_and_unread_results_cannot_pass(runtime):
