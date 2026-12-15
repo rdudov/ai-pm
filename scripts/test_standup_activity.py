@@ -204,8 +204,21 @@ def test_gmail_delivery_is_bound_to_the_task_proof_and_receipt_date(runtime, mon
     path = store / message_id / "metadata.json"
     path.parent.mkdir(parents=True)
     metadata = {"message_id": message_id, "thread_id": "thread1", "rfc_message_id": "<message@example.test>",
-                "from": "sender@example.test", "date": "Mon, 14 Dec 2026 23:00:00 -0800"}
+                "from": "sender@example.test", "date": "Tue, 15 Dec 2026 08:00:00 +0000"}
     path.write_text(json.dumps(metadata))
+    primary_path = thread_tick.STATE_DIR.parent / "standup-gmail-headers" / f"{message_id}.json"
+    primary_path.parent.mkdir()
+    headers = [{"name": "Message-ID", "value": metadata["rfc_message_id"]},
+               {"name": "From", "value": metadata["from"]}]
+    captured = {"id": message_id, "threadId": metadata["thread_id"], "labelIds": ["SENT"],
+                "payload": {"headers": headers}}
+    with pytest.raises(activity.SourceUnavailable, match="исходного Date"):
+        activity.gmail_receipt(message_id)
+    primary_path.write_text(json.dumps(captured))
+    with pytest.raises(activity.SourceUnavailable, match="исходного Date"):
+        activity.gmail_receipt(message_id)
+    headers.append({"name": "Date", "value": "Mon, 14 Dec 2026 23:00:00 -0800"})
+    primary_path.write_text(json.dumps(captured))
     inventory = activity.collect(NOW, "UTC")
     value = document(inventory)
     result = value["activity_assessments"][0]["results"][0]
@@ -213,6 +226,20 @@ def test_gmail_delivery_is_bound_to_the_task_proof_and_receipt_date(runtime, mon
     assert primary["at"] == NOW.isoformat()
     result["gmail_receipt"] = primary["receipt"]
     activity.validate(value, inventory)
+
+    primary_path.write_text(json.dumps(captured) + "\n")
+    with pytest.raises(ValueError, match="Дата или байты"):
+        activity.validate(value, inventory)
+    primary_path.write_text(json.dumps(captured))
+    for changed in ({"id": "foreign"}, {"threadId": "foreign"}, {"labelIds": ["INBOX"]},
+                    {"payload": {"headers": headers + [headers[-1]]}},
+                    {"payload": {"headers": headers[:-1] + [{"name": "Date", "value": "15 Dec 2026 07:00:00 -0000"}]}},
+                    {"payload": {"headers": headers[1:]}},
+                    {"payload": {"headers": headers[:1] + headers[2:]}}):
+        primary_path.write_text(json.dumps({**captured, **changed}))
+        with pytest.raises(activity.SourceUnavailable, match="исходного Date"):
+            activity.validate(value, inventory)
+    primary_path.write_text(json.dumps(captured))
 
     result["at"] = (NOW - timedelta(seconds=1)).isoformat()
     with pytest.raises(ValueError, match="Дата или байты"):

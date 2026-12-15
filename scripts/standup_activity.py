@@ -124,28 +124,45 @@ def cites_gmail_id(text: str, message_id: str) -> bool:
 
 
 def gmail_receipt(message_id: str) -> dict:
+    import thread_tick
+
     if not isinstance(message_id, str) or re.fullmatch(r"[A-Za-z0-9_-]+", message_id) is None:
         raise ValueError("Неверный идентификатор квитанции Gmail")
     fallback = product_memory.tasks_repo() / ".state/gmail/product-owner/sent"
     store = Path(os.environ.get("GMAIL_SENT_DIR") or fallback).expanduser().resolve()
     path = store / message_id / "metadata.json"
+    primary = thread_tick.STATE_DIR.parent.resolve() / "standup-gmail-headers" / f"{message_id}.json"
     try:
-        if path.resolve(strict=True) != path:
+        if any(p.resolve(strict=True) != p or not p.is_file() for p in (path, primary)):
             raise ValueError("Неверный адрес квитанции Gmail")
         raw = read_source(path)
         metadata = json.loads(raw)
-        # A local receipt can be written even if the Gmail metadata lookup
-        # failed. Require headers that are read back from the sent message.
+        primary_raw = read_source(primary)
+        message = json.loads(primary_raw)
         if (not isinstance(metadata, dict) or metadata.get("message_id") != message_id
-                or not all(metadata.get(key) for key in ("thread_id", "rfc_message_id", "from"))):
+                or not all(isinstance(metadata.get(key), str) and metadata[key].strip()
+                           for key in ("thread_id", "rfc_message_id", "from"))
+                or message["id"] != message_id or message["threadId"] != metadata["thread_id"]
+                or not isinstance(message["labelIds"], list) or "SENT" not in message["labelIds"]):
             raise ValueError("Не подтверждена идентичность отправленного письма")
-        date = parsedate_to_datetime(metadata["date"])
+        # The local mirror may contain a fallback or a retained Date. Only the
+        # product owner's addressed Gmail metadata response can date this send.
+        headers = message["payload"]["headers"]
+        if not isinstance(headers, list):
+            raise ValueError("Нет исходных заголовков отправленного письма")
+        identity = {"message-id": metadata["rfc_message_id"], "from": metadata["from"]}
+        for name, value in identity.items():
+            if [h["value"] for h in headers if h["name"].lower() == name] != [value]:
+                raise ValueError("Не совпадают исходные заголовки отправленного письма")
+        date_header, = [h["value"] for h in headers if h["name"].lower() == "date"]
+        date = parsedate_to_datetime(date_header)
         if date.tzinfo is None:
             raise ValueError("Дата Gmail требует явный часовой пояс")
-    except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
-        raise SourceUnavailable(f"Не подтверждена датированная квитанция Gmail {message_id}") from error
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RuntimeError) as error:
+        raise SourceUnavailable(f"Нет подтверждённого исходного Date отправленного письма Gmail {message_id}") from error
     return {"receipt": {"message_id": message_id, "source": str(path),
-                        "sha256": hashlib.sha256(raw).hexdigest()},
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "date_source": str(primary), "date_sha256": hashlib.sha256(primary_raw).hexdigest()},
             "at": date.astimezone(timezone.utc).isoformat()}
 
 
