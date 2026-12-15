@@ -116,6 +116,26 @@ def previous_editions(legacy_path: Path | None = None) -> list[dict]:
     return [{**latest, "body": body, "plans": plans}]
 
 
+def edition_context(editions: list[dict]) -> list[dict]:
+    """Keep full letters/promises; address the repeated internal composition.
+
+    This is an input projection only. The ledger, original composition, both
+    MIME bodies, receipts and retention remain untouched.
+    """
+    projected = []
+    for index, edition in enumerate(editions):
+        value = dict(edition)
+        composition = edition.get("composition", {})
+        if "composition" in edition:
+            del value["composition"]
+            value["composition_source"] = startup_context.reference(
+                composition,
+                f"{outbound.LEDGER}#/threads/portfolio/daily_editions/{index}/composition",
+                read_before_decision=False, historical=True)
+        projected.append(value)
+    return projected
+
+
 
 def validate_plans(plans) -> None:
     keys = {"product", "action", "result", "deadline"}
@@ -161,14 +181,17 @@ def prompt(packet: dict, local_date: str) -> str:
 {{"intro":"коротко о предшественнике", "headline":"главное событие для темы",
 "outcomes":[{{"id":"прежний id","status":"получилось|частично|перенесено|снято",
 "detail":"краткий итог","deadline":"при переносе — когда","approach":"другой путь"}}],
-"plans":[{{"product":"работа (номер задачи)","action":"действие","result":"результат","deadline":"срок"}}],
-"rows":[{{"work":"работа (номер задачи)","outcome_ids":["прежний id"],"plan_indexes":[0]}}],
-"activity_assessments":[{{"id":"id кандидата из daily_activity","disposition":"result|no_change|outside_scope|duplicate|insufficient",
-"reason":"что установлено по фактам","at":"ISO8601 с зоной для result",
+"plans":[{{"product":"предмет работы без внутренних номеров","action":"действие","result":"результат","deadline":"срок"}}],
+"rows":[{{"work":"предмет работы без внутренних номеров","outcome_ids":["прежний id"],"plan_indexes":[0]}}],
+"activity_assessments":[{{"id":"id кандидата ИЛИ его observations из daily_activity","disposition":"result|no_change|outside_scope|duplicate|insufficient",
+"reason":"что установлено по фактам",
 "duplicate_of":"id подтверждённой работы для duplicate",
-"evidence":[{{"source":"точный адрес из sources кандидата","quote":"дословный фрагмент первичного источника"}}]}}],
+"evidence":[{{"source":"точный адрес из sources основания","quote":"дословный фрагмент первичного источника"}}],
+"results":[{{"id":"id основания/порядковый номер","at":"ISO8601 с зоной",
+"evidence":[{{"source":"точный адрес","quote":"дословные датировка и результат"}}]}}]}}],
 "daily_results":[{{"direction":"ключ действующего направления из daily_activity.directions",
-"task_ids":["id подтверждённых задач"],"work":"предмет работы без внутренних номеров",
+"task_ids":["id задач этих результатов"],"result_ids":["id отдельных результатов из assessments.results"],
+"work":"предмет работы без внутренних номеров",
 "detail":"конкретное изменение или что проверили и чем кончилось; продолжение или препятствие",
 "outcome_ids":["прежние обещания, чей итог уже показан этим пунктом"]}}],
 "extras":["важная новость"],"removed":[],"waiting":["понятное важное ожидание"],
@@ -186,7 +209,18 @@ findings/verification и датированное основание в trace/к
 product_records — адреса свежих материалов продакта внутри той же задачи;
 открой относящиеся первичные проверки/установку/доставку, даже без прогона и
 квитанции task_news. Их свежесть — повод читать, а не готовый результат.
-Дай ровно одну activity_assessments с точными цитатами прочитанного.
+Дай ровно одну activity_assessments для кандидата и отдельно для КАЖДОГО его
+observations.id: это независимые первичные основания, включая действующие,
+закрытые цели и каждое датированное событие их существующего журнала.
+sources кандидатов и observations, а также primary_source — id из общего source_catalog: адрес
+собирается как directory/name. Открой все sources основания, процитируй каждый.
+Адрес #bytes=смещение,длина означает ровно эти байты журнала, не весь архив.
+В record.src может быть текстовая ссылка; разреши её по контексту оригинала.
+Каталог нужной прежней версии — goal_history_root/observations.history этой цели:
+читай адресно, не обходи все архивы. Возвращай SHA256 дополнительных полных источников.
+Сверь хронологию всех результатов одной работы: более раннее основание не
+заменяет позднее. Повтор одного результата из другого источника отметь duplicate,
+но новое измерение, проверка, установка или изменённый вывод — отдельный результат.
 Цитата до2000 знаков, не копия всего отчёта. Если для датировки или результата
 нужно открыть первичное основание по ссылке из отчёта внутри той же задачи,
 читай адресно (md/json/jsonl/txt), добавь в evidence source/quote и sha256 полных
@@ -197,7 +231,9 @@ product_records — адреса свежих материалов продак�
 рутинной отметке или прежнему неизменному ожиданию. Выбор по смыслу — твоя работа
 по полному контексту. Учитывай все направления установки; исключённые не возвращай.
 Явная проектная связь и первичные источники важнее похожего названия.
-result требует датированное действие И его конкретный результат в общем окне
+result требует непустой results: каждое отличающееся действие и его итог отдельно,
+со своим id основания/номер, временем и цитатами. Другие dispositions имеют results:[].
+Для каждого результата нужно датированное действие И его конкретный итог в общем окне
 daily_activity.window (начало открыто, конец включён; это24часа, не дата создания).
 Отрицательный опыт, частичный результат, проверка/установка продакта, доставка,
 давняя или дочерняя задача, остановка после работы и работа без прогона тоже могут
@@ -206,7 +242,10 @@ daily_activity.window (начало открыто, конец включён; �
 отсутствие результата; outside_scope — принадлежность исключённой области;
 duplicate — только ещё один след ТОЙ ЖЕ работы со ссылкой duplicate_of на result.
 Если факт не удаётся установить, insufficient: неполноту нельзя выдавать за тишину.
-Все result id покажи ровно один раз в daily_results.task_ids. Первые N, восемь строк
+Каждый results.id покажи ровно один раз в daily_results.result_ids. task_ids —
+точно задачи этих результатов; задача может встречаться в нескольких пунктах,
+если выводы отличаются. Связанные выводы допустимо объединять без их потери.
+Первые N, восемь строк
 плана, старые письма, каталог треда, цели и ссылки плана охват не ограничивают.
 Каждая работа по памяти должна иметь свой понятный вывод. Связанные результаты
 можно объединить, сохранив каждый отдельный вывод. work до90, detail до600 знаков,
@@ -238,7 +277,8 @@ waiting_count — общее число внешних ожиданий, вкл�
 regular_jobs — первичный журнал регулярных работ. Обязательные факты дверь
 добавляет в Главное сама: учитывай их в пределе трёх, не дублируй.
 Не прячь простыню в intro, вопросы или ожидания; никаких хешей, попыток и
-проверяющих. Прежний полный выпуск и promises находятся в previous_editions.
+проверяющих. Прежний полный выпуск и promises находятся в previous_editions;
+внутренний разбор доступен адресно в composition_source, оригиналы сохранены.
 Не выдумывай факты; прочитай полный текущий план и относящиеся оригиналы.
 wake_health дверь добавит в ожидания; это не сделанная работа.
 {plain_russian.as_bullet()}
@@ -552,7 +592,7 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
     stage = "sources"
     try:
         packet = source_packet(moment)
-        packet["previous_editions"] = previous_editions(legacy_path)
+        packet["previous_editions"] = edition_context(previous_editions(legacy_path))
         if mechanically_empty(packet) and not any(x.get("plans") for x in packet["previous_editions"][-1:]):
             if pending:
                 return {**pending, "deferred": True}

@@ -15,6 +15,7 @@ import daily_standup as daily
 import outbound
 import process_map_state as observer
 import product_memory
+import product_goal
 import standup_activity as activity
 import startup_context
 import task_news
@@ -34,6 +35,7 @@ def runtime(tmp_path, monkeypatch):
     (tmp_path / 'state').mkdir()
     monkeypatch.setattr(product_memory, 'tasks_repo', lambda: tmp_path)
     monkeypatch.setattr(product_memory, 'installation', lambda: copy.deepcopy(CONFIG))
+    monkeypatch.setattr(product_goal, 'root', lambda: tmp_path / 'goals')
     monkeypatch.setattr(thread_tick, 'STATE_DIR', tmp_path / 'state')
     monkeypatch.setattr(task_news, 'engine_facts', facts)
     catalogue = []
@@ -60,13 +62,18 @@ def task(runtime, number, stamp=None):
 
 def document(inventory, disposition='result'):
     decisions, results = [], []
-    for candidate in inventory['candidates']:
+    units = activity.assessment_units(inventory)
+    for candidate in units.values():
+        evidence = [{'source': ref['source'], 'quote': activity.read_source(Path(ref['source'])).decode()}
+                    for ref in candidate['sources']]
         decisions.append({'id': candidate['id'], 'disposition': disposition,
-                          'at': NOW.isoformat(), 'reason': 'Прочитаны датированные первичные результаты.',
-                          'evidence': [{'source': ref['source'], 'quote': Path(ref['source']).read_text()}
-                                       for ref in candidate['sources']]})
+                          'reason': 'Прочитаны датированные первичные результаты.',
+                          'evidence': evidence, 'results': ([{'id':candidate['id']+'/1',
+                              'at':NOW.isoformat(), 'evidence':copy.deepcopy(evidence)}]
+                              if disposition == 'result' else [])})
         if disposition == 'result':
-            results.append({'direction': 'alpha', 'task_ids': [candidate['id']],
+            results.append({'direction': 'alpha', 'task_ids': [candidate['task_id']],
+                            'result_ids':[candidate['id']+'/1'],
                             'work': 'Измерение', 'detail': f'Получен результат варианта {candidate["id"]}.',
                             'outcome_ids': []})
     return {'intro': 'Продолжаю план.', 'headline': 'Получены результаты', 'plans': [],
@@ -162,7 +169,7 @@ def test_actual_action_dates_obey_one_absolute_window(runtime, offset, accepted)
     task(runtime, 1)
     inventory = activity.collect(NOW, 'UTC')
     value = document(inventory)
-    value['activity_assessments'][0]['at'] = (NOW+timedelta(seconds=offset)).astimezone(timezone(timedelta(hours=3))).isoformat()
+    value['activity_assessments'][0]['results'][0]['at'] = (NOW+timedelta(seconds=offset)).astimezone(timezone(timedelta(hours=3))).isoformat()
     if accepted:
         activity.validate(value, inventory)
     else:
@@ -187,6 +194,7 @@ def test_same_work_multiple_traces_requires_one_confirmed_owner(runtime):
     task(runtime, 1); task(runtime, 2)
     inventory = activity.collect(NOW, 'UTC'); value = document(inventory)
     value['activity_assessments'][1].update(disposition='duplicate', duplicate_of='1')
+    value['activity_assessments'][1]['results'] = []
     value['daily_results'].pop()
     activity.validate(value, inventory)
     value['activity_assessments'][1]['duplicate_of'] = '2'
@@ -246,7 +254,7 @@ def test_no_actual_work_is_assessed_explicitly_and_cannot_be_fabricated_by_fresh
         value = document(inventory, disposition)
         activity.validate(value, inventory)
         value['daily_results'] = [{'direction':'alpha','task_ids':['1'],'work':'False','detail':'False','outcome_ids':[]}]
-        with pytest.raises(ValueError, match='подтверждённая'):
+        with pytest.raises(ValueError, match='подтверждённ'):
             activity.validate(value, inventory)
 
 
@@ -306,3 +314,131 @@ def test_manual_product_check_without_run_receipt_or_root_touch_is_candidate(run
     assert [row['id'] for row in value['candidates']] == ['1']
     assert value['candidates'][0]['product_records']['directories'] == [
         {'directory':str(nested),'files':[{'name':'acceptance.json'}]}]
+
+
+def test_current_closed_and_addressed_history_sources_survive_stale_roots(runtime, monkeypatch):
+    directory = task(runtime, 1, NOW-timedelta(days=20))
+    goal_root = product_goal.root(); goal_root.mkdir()
+    proof_dir = directory/'evidence'/'deeper'/'observed'
+    proof_dir.mkdir(parents=True)
+    original = {'id':'01','thread':'alpha','main_task':1,'correctives':[],
+                'waiting':{'at':NOW.isoformat(),'src':str(proof_dir/'first.json')}}
+    (proof_dir/'first.json').write_text('{"result":"measurement"}')
+    history = goal_root/'history'/'01';history.mkdir(parents=True)
+    (history/'01-original.json').write_text(json.dumps(original))
+    (goal_root/product_goal.JOURNAL).write_text(json.dumps({
+        'at':NOW.isoformat(),'goal':'01','event':'wait','src':str(proof_dir/'first.json')})+'\n')
+    # A settled repair's proof uses the goal owner's exact immutable address.
+    task(runtime, 2, NOW-timedelta(days=20))
+    (history/'corrective-2-1.json').write_text(json.dumps({'task':2,'accepted':{
+        'at':NOW.isoformat(),'src':str(proof_dir/'first.json')}}))
+    current = {**original, 'state':'closed', 'waiting':None,
+               'closed':{'at':NOW.isoformat(),'src':str(proof_dir/'installed.json')},
+               'settled_correctives':{'accepted':[2]}}
+    (proof_dir/'installed.json').write_text('{"result":"installation"}')
+    (goal_root/'01.json').write_text(json.dumps(current))
+    # Old recursive archive access must be unnecessary, even with bad bytes.
+    (history/'archive').mkdir(); (history/'archive'/'bad.json').write_bytes(b'\xff')
+    monkeypatch.setattr(Path,'rglob',lambda *args: pytest.fail('Recursive archive walk'))
+    inventory = activity.collect(NOW,'UTC')
+    assert {row['id'] for row in inventory['candidates']} == {'1','2'}
+    units = activity.assessment_units(inventory)
+    assert {str(proof_dir/name) for name in ['first.json','installed.json']} <= {
+        ref['source'] for unit in units.values() for ref in unit['sources']}
+    value = document(inventory);activity.validate(value,inventory)
+    # Root result alone formerly passed and now leaves primary units unassessed.
+    value['activity_assessments'] = [row for row in value['activity_assessments'] if row['id'] in {'1','2'}]
+    with pytest.raises(ValueError,match='Каждый кандидат'):
+        activity.validate(value,inventory)
+
+
+def test_two_different_results_of_one_source_each_require_visible_coverage(runtime):
+    task(runtime,1)
+    inventory = activity.collect(NOW,'UTC');value = document(inventory)
+    second = copy.deepcopy(value['activity_assessments'][0]['results'][0])
+    second['id'] = '1/2'; second['at'] = (NOW-timedelta(hours=1)).isoformat()
+    value['activity_assessments'][0]['results'].append(second)
+    with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
+        activity.validate(value,inventory)
+    extra = {**value['daily_results'][0], 'result_ids':['1/2'], 'detail':'Другой отдельный вывод.'}
+    value['daily_results'].append(extra)
+    activity.validate(value,inventory)
+    value['daily_results'][1]['result_ids'] = ['1/1']
+    with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
+        activity.validate(value,inventory)
+
+
+def test_goal_source_bytes_and_missing_goal_refuse_instead_of_quiet(runtime):
+    task(runtime,1,NOW-timedelta(days=20))
+    goal_root=product_goal.root();goal_root.mkdir()
+    path=goal_root/'01.json';path.write_bytes(b'\xff')
+    with pytest.raises(ValueError):
+        activity.collect(NOW,'UTC')
+    path.write_text(json.dumps({'id':'01','thread':'alpha','main_task':1,'closed':None}))
+    inventory=activity.collect(NOW,'UTC');value=document(inventory)
+    path.write_text(path.read_text()+' ')
+    with pytest.raises(ValueError,match='изменился'):
+        activity.validate(value,inventory)
+
+
+def test_fresh_goal_source_probe_failure_refuses_without_a_quiet_inventory(runtime, monkeypatch):
+    directory=task(runtime,1,NOW-timedelta(days=20))
+    goal_root=product_goal.root();goal_root.mkdir()
+    proof=directory/'evidence.json';proof.write_text('{}')
+    (goal_root/'01.json').write_text(json.dumps({'id':'01','thread':'alpha','main_task':1,
+                                               'waiting':{'src':str(proof)}}))
+    is_file=Path.is_file
+    def failed(path):
+        if path==proof:raise PermissionError('source unavailable')
+        return is_file(path)
+    monkeypatch.setattr(Path,'is_file',failed)
+    with pytest.raises(startup_context.InputLimitError,match='Не прочитан источник свежей цели'):
+        activity.collect(NOW,'UTC')
+
+
+def test_edition_projection_keeps_full_bodies_promises_and_receipts_without_mutating_storage():
+    edition={'event_id':'old','at':NOW.isoformat(),'message_id':'receipt',
+             'plans':[{'id':'promise'}], 'body':'Full plain','html':'Full HTML',
+             'composition':{'plans':[{'id':'promise'}],'activity_assessments':[{'evidence':'я'*57000}],
+                            'daily_results':[{'detail':'Distinct conclusion'}]}}
+    original=copy.deepcopy(edition)
+    projected=daily.edition_context([edition])[0]
+    assert edition==original
+    assert projected['body']==edition['body'] and projected['html']==edition['html']
+    assert projected['plans']==edition['plans'] and projected['message_id']=='receipt'
+    ref=projected['composition_source']
+    assert ref['source'].endswith('/0/composition')
+    assert 'composition' not in projected
+    assert ref['projection_sha256']==startup_context.reference(edition['composition'],'')['projection_sha256']
+    assert ref['read_before_decision'] is False
+
+
+def test_goal_journal_reads_recent_suffix_with_exact_byte_addresses(runtime, monkeypatch):
+    root=product_goal.root(); root.mkdir()
+    path=root/product_goal.JOURNAL
+    boundary=json.dumps({'at':(NOW-timedelta(days=2)).isoformat(),'goal':'01'})+'\n'
+    recent=[json.dumps({'at':(NOW-timedelta(hours=i)).isoformat(),'goal':'01','event':'wait',
+                        'src':'Связь по контексту'})+'\n' for i in [3,2,1]]
+    raw=('Old archive without a needed decision\n'*50000+boundary+''.join(recent)).encode()
+    path.write_bytes(raw)
+    opened=Path.open; reads=[]
+    class Observed:
+        def __init__(self, handle): self.handle=handle
+        def __enter__(self): return self
+        def __exit__(self,*args): self.handle.close()
+        def seek(self,*args): return self.handle.seek(*args)
+        def read(self,size=-1):
+            reads.append(size);return self.handle.read(size)
+    def observe(file,*args,**kwargs):
+        handle=opened(file,*args,**kwargs)
+        return Observed(handle) if file==path else handle
+    monkeypatch.setattr(Path,'open',observe)
+    rows=list(activity.goal_journal(NOW-timedelta(days=1)))
+    assert len(rows)==3 and sum(reads)<70000
+    for record,ref in rows:
+        assert activity.read_source(Path(ref['source'])).decode().strip()==json.dumps(record)
+        assert activity.source(Path(ref['source']))==ref
+    monkeypatch.setattr(Path,'open',opened)
+    path.write_bytes(raw[:-2]+b'!\n')
+    with pytest.raises(ValueError):
+        list(activity.goal_journal(NOW-timedelta(days=1)))

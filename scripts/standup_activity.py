@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 import product_memory
+import product_goal
 import startup_context
 
 # Current primary reports only. Never recurse through evidence, repository
@@ -34,19 +35,210 @@ def instant(value: str) -> datetime:
     return value
 
 
-def source(path: Path, *, quote: str | None = None) -> dict:
+def read_source(path: Path) -> bytes:
+    """Full bounded file, or an exact byte-addressed journal record."""
+    filename, marker, span = str(path).partition("#bytes=")
     try:
-        with path.open("rb") as handle:
-            raw = handle.read(MAX_SOURCE_BYTES + 1)
+        offset, length = (map(int, span.split(",")) if marker else (0, MAX_SOURCE_BYTES + 1))
+        if offset < 0 or length < 1 or (marker and length > MAX_SOURCE_BYTES):
+            raise ValueError("неверный байтовый адрес источника")
+        with Path(filename).open("rb") as handle:
+            handle.seek(offset)
+            raw = handle.read(length)
         if len(raw) > MAX_SOURCE_BYTES:
             raise ValueError("источник превышает предел чтения 2000000 байт")
+        if marker and len(raw) != length:
+            raise ValueError("неполная запись источника")
+        return raw
+    except (OSError, ValueError) as error:
+        raise startup_context.InputLimitError(f"не прочитан источник суток {path}: {error}") from error
+
+
+def source(path: Path, *, quote: str | None = None) -> dict:
+    raw = read_source(path)
+    try:
         text = raw.decode("utf-8")
-    except (OSError, UnicodeError, ValueError) as error:
+    except UnicodeError as error:
         raise startup_context.InputLimitError(f"не прочитан источник суток {path}: {error}") from error
     if quote is not None and quote not in text:
         raise ValueError(f"Цитата отсутствует в источнике {path}")
     return {"source": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
             "bytes": len(raw), "chars": len(text)}
+
+
+def goal_journal(start: datetime):
+    """Recent append-ordered owner records; seek past years of earlier history.
+
+    product_goal._save writes aware UTC `at` under the goal lock. The suffix is
+    read backwards in blocks; no second journal, cursor or retention policy.
+    """
+    path = product_goal.root() / product_goal.JOURNAL
+    if not path.exists():
+        return
+    with path.open("rb") as handle:
+        cursor = handle.seek(0, 2)
+        buffer = b""
+        while cursor:
+            lower = max(0, cursor - 65536)
+            handle.seek(lower)
+            buffer = handle.read(cursor - lower) + buffer
+            cursor = lower
+            lines = buffer.splitlines(keepends=True)
+            buffer = lines.pop(0) if cursor else b""
+            position = cursor + len(buffer) + sum(map(len, lines))
+            if len(buffer) > MAX_SOURCE_BYTES:
+                raise startup_context.InputLimitError("Запись журнала целей превышает предел чтения")
+            for raw in reversed(lines):
+                position -= len(raw)
+                record = json.loads(raw)
+                if instant(record["at"]) <= start:
+                    return
+                ref = source(Path(f"{path}#bytes={position},{len(raw)}"))
+                yield record, ref
+
+
+def goal_observations(start: datetime, tasks: dict, directions: dict) -> dict:
+    """Current/closed sources and each dated transition in the existing journal."""
+    goals = {}
+    for goal in product_goal.load_all():
+        if goal.get("unreadable"):
+            raise ValueError(f"Не прочитана цель {goal['id']}; охват суток неполон")
+        goals[str(goal["id"])] = goal
+    # The tolerant general panel reader can ignore non-object JSON. A morning's
+    # coverage cannot silently lose such a current record.
+    if {path.stem for path in product_goal.root().glob("*.json")} != set(goals):
+        raise ValueError("Неполный каталог целей; охват суток неизвестен")
+    records = [(goal, source(product_goal.root() / f"{goal['id']}.json"))
+               for goal in goals.values() if goal.get("thread") in directions]
+    for record, ref in goal_journal(start):
+        goal = goals.get(str(record["goal"]))
+        if goal is None:
+            raise ValueError(f"Нет цели из журнала {record['goal']}")
+        if goal.get("thread") in directions:
+            records.append(({**record, "main_task": record.get("task", goal.get("main_task")),
+                             "id": goal["id"]}, ref))
+    observations: dict[str, dict] = {}
+    for record, ref in records:
+        fresh = "#bytes=" in ref["source"] or Path(ref["source"]).stat().st_mtime > start.timestamp()
+        links = [(record.get("main_task"), record)]
+        links.extend((item["task"], item) for item in record.get("correctives", []))
+        for ids in record.get("settled_correctives", {}).values():
+            for key in ids:
+                version = record.get("corrective_versions", {}).get(str(key), 1)
+                archived = product_goal.corrective_history(str(record["id"]), key, version)
+                if archived.stat().st_mtime > start.timestamp():
+                    links.append((key, {"src": str(archived)}))
+        for key, linked in links:
+            if key is None:
+                continue
+            key = str(key)
+            # src is a structured address field, never a phrase to classify.
+            pending, addresses = [linked], set()
+            while pending:
+                value = pending.pop()
+                if isinstance(value, dict):
+                    if isinstance(value.get("src"), str):
+                        addresses.add(value["src"])
+                    pending.extend(item for name, item in value.items()
+                                   if name != "correctives" and isinstance(item, (dict, list)))
+                elif isinstance(value, list):
+                    pending.extend(value)
+            paths = []
+            for address in sorted(addresses):
+                target = Path(address.partition("#")[0])
+                if not target.is_absolute():
+                    target = (product_memory.root().joinpath(*target.parts[1:])
+                              if target.parts and target.parts[0] == "content" else
+                              product_goal.root() / target if target.parts and target.parts[0] == "history"
+                              else product_memory.HOME / target)
+                try:
+                    available = target.is_file()
+                except OSError as error:
+                    # src also permits an owner's prose reference. Keep it
+                    # verbatim on a fresh decision for contextual resolution;
+                    # a failed path probe is never evidence of a result.
+                    if fresh:
+                        raise startup_context.InputLimitError(
+                            f"Не прочитан источник свежей цели {target}: {error}") from error
+                    available = False
+                if available and target.suffix in {".md", ".json", ".jsonl", ".txt"}:
+                    target = target.resolve(strict=True)
+                    boundary = (product_memory.tasks_repo() / "tasks").resolve()
+                    parts = (target.relative_to(boundary).parts if target.is_relative_to(boundary)
+                             else target.relative_to(product_goal.root().resolve()).parts
+                             if target.is_relative_to(product_goal.root().resolve()) else target.parts)
+                    if any(part in {".runner", "test-runtime", "source", ".git"} for part in parts):
+                        raise ValueError(f"Основание цели указывает на недопустимый источник: {target}")
+                    paths.append(target)
+            if not fresh and not any(path.stat().st_mtime > start.timestamp() for path in paths):
+                continue
+            if key not in tasks:
+                raise ValueError(f"Цель ссылается на отсутствующую задачу {key}")
+            units = observations.setdefault(key, {})
+            for proof in [source(path) for path in paths] or [ref]:
+                # Journal transitions without a separate file share one goal's
+                # chronological reading. Every exact record remains mandatory.
+                identity = proof["source"] if paths or "#bytes=" not in ref["source"] else "goal:" + str(record["id"])
+                unit = units.setdefault(identity, {
+                    "id": key + ":" + hashlib.sha256(identity.encode()).hexdigest()[:16],
+                    **({"primary_source": identity} if not identity.startswith("goal:") else {}), "sources": {},
+                    "history": str(product_goal.root() / "history" / str(record["id"]))})
+                unit["sources"][ref["source"]] = ref
+                unit["sources"][proof["source"]] = proof
+    return {key: [{**unit, "sources": list(unit["sources"].values())}
+                  for unit in units.values()] for key, units in observations.items()}
+
+
+def assessment_units(inventory: dict) -> dict:
+    """One task-root reading plus every independently addressed goal source."""
+    result = {}
+    references = {item["id"]: {**{key: value for key, value in item.items() if key not in {"id", "name"}},
+                               "source": str(Path(group["directory"]) / item["name"])}
+                  for group in inventory.get("source_catalog", {}).get("directories", [])
+                  for item in group["files"]}
+    for candidate in inventory["candidates"]:
+        root_ref = candidate["sources"][0]
+        root = str(Path((references[root_ref] if isinstance(root_ref, str) else root_ref)["source"]).parent)
+        for original in [candidate, *candidate.get("observations", [])]:
+            unit = {**original, "sources": [references[key] if isinstance(key, str) else key
+                                            for key in original["sources"]]}
+            if "primary_source" in unit and references:
+                unit["primary_source"] = references[unit["primary_source"]]["source"]
+            if "history" in unit and "goal_history_root" in inventory:
+                unit["history"] = str(Path(inventory["goal_history_root"]) / unit["history"])
+            if unit["id"] in result:
+                raise ValueError("Повторный id первичного основания суток")
+            result[unit["id"]] = {**unit, "task_id": candidate["id"], "root": root,
+                                  "required_sources": ([x["source"] for x in unit["sources"]]
+                                                       if original is not candidate else
+                                                       [x["source"] for x in unit["sources"]
+                                                        if Path(x["source"]).name in {"findings.md", "verification.md"}
+                                                        and x["chars"]])}
+    return result
+
+
+def compact_sources(inventory: dict) -> None:
+    """Lossless shared source identities, using the existing directory manifest."""
+    refs, ids = {}, {}
+    for candidate in inventory["candidates"]:
+        for unit in [candidate, *candidate.get("observations", [])]:
+            if "history" in unit:
+                directory = Path(unit["history"])
+                parent = str(directory.parent)
+                if inventory.setdefault("goal_history_root", parent) != parent:
+                    raise ValueError("Несовместимые адреса истории целей")
+                unit["history"] = directory.name
+            for ref in unit["sources"]:
+                path = ref["source"]
+                if path in refs and refs[path] != ref:
+                    raise ValueError(f"Источник целей изменился во время сбора: {path}")
+                refs[path] = ref
+                ids.setdefault(path, str(len(ids)))
+            unit["sources"] = [ids[ref["source"]] for ref in unit["sources"]]
+            if "primary_source" in unit:
+                unit["primary_source"] = ids[unit["primary_source"]]
+    inventory["source_catalog"] = startup_context.compact_records(
+        [{**ref, "id": ids[path]} for path, ref in refs.items()]) if refs else {}
 
 
 def collect(moment: datetime, zone: str) -> dict:
@@ -92,6 +284,7 @@ def collect(moment: datetime, zone: str) -> dict:
                     receipts.setdefault(key, []).append({"at": stamp, "checkpoint": str(path),
                                                          "direction": name, "proof": proof})
 
+    observations = goal_observations(start, tasks, config)
     candidates = []
     for key, (task, directory) in tasks.items():
         paths = [directory / name for name in REPORTS if (directory / name).exists()]
@@ -114,7 +307,7 @@ def collect(moment: datetime, zone: str) -> dict:
         # A concurrent/future write cannot hide an earlier action in its body.
         probes = paths + [directory / name for name in FACT_PATHS if (directory / name).exists()]
         fresh = any(path.stat().st_mtime > start.timestamp() for path in probes)
-        if not fresh and key not in receipts and not product_records:
+        if not fresh and key not in receipts and not product_records and key not in observations:
             continue
         originals = {str(path): source(path) for path in paths}
         if str(directory / "task.md") not in originals:
@@ -143,6 +336,7 @@ def collect(moment: datetime, zone: str) -> dict:
         candidates.append({"id": key, "title": task["title"], "projects": task.get("projects", []),
                            "sources": list(originals.values()), "events": events,
                            "product_records": startup_context.compact_records(product_records) if product_records else {},
+                           "observations": observations.get(key, []),
                            "receipts": receipts.get(key, [])})
     result = {"window": {"start": start.isoformat(), "end": end.isoformat(),
                          "timezone": zone, "interval": "(start,end]"},
@@ -150,6 +344,7 @@ def collect(moment: datetime, zone: str) -> dict:
                                     ("title", "projects", "products")}
                              for name, value in config.items()},
               "catalogue_count": len(tasks), "candidates": candidates}
+    compact_sources(result)
     startup_context.require_size(startup_context.render(result),
                                  startup_context.MAX_PACKET_CHARS, "daily activity inventory")
     return result
@@ -157,7 +352,7 @@ def collect(moment: datetime, zone: str) -> dict:
 
 def validate(data: dict, inventory: dict) -> None:
     """Check identities, dated citations and visible coverage; never infer meaning."""
-    candidates = {row["id"]: row for row in inventory["candidates"]}
+    candidates = assessment_units(inventory)
     decisions = data.get("activity_assessments")
     results = data.get("daily_results")
     if not isinstance(decisions, list) or not isinstance(results, list):
@@ -166,7 +361,7 @@ def validate(data: dict, inventory: dict) -> None:
     if sorted(ids) != sorted(candidates):
         raise ValueError("Каждый кандидат суток требует ровно одну оценку; чужие id запрещены")
     start, end = (instant(inventory["window"][key]) for key in ("start", "end"))
-    confirmed, duplicates = set(), []
+    confirmed, result_tasks, duplicates = set(), {}, []
     for row in decisions:
         disposition = row["disposition"]
         if disposition not in {"result", "no_change", "outside_scope", "duplicate", "insufficient"}:
@@ -177,30 +372,48 @@ def validate(data: dict, inventory: dict) -> None:
             raise ValueError(f"Неполные источники задачи {row['id']}: {row['reason']}")
         if disposition == "result":
             confirmed.add(row["id"])
-            if not start < instant(row["at"]) <= end:
-                raise ValueError("Действие вне общего окна суток")
+            if not isinstance(row.get("results"), list) or not row["results"]:
+                raise ValueError("Подтверждённое основание требует отдельные результаты")
+        elif row.get("results"):
+            raise ValueError("Результат разрешён только подтверждённому основанию")
         if disposition == "duplicate":
             duplicates.append(row.get("duplicate_of"))
         # Even a 'no change' decision has to cite what was actually checked.
         originals = {item["source"]: item for item in candidates[row["id"]]["sources"]}
         if not isinstance(row.get("evidence"), list) or not row["evidence"]:
             raise ValueError("Оценка без прочитанного первичного источника")
-        required = {path for path, ref in originals.items()
-                    if Path(path).name in {"findings.md", "verification.md"} and ref["chars"]}
+        required = set(candidates[row["id"]]["required_sources"])
         if not required.issubset({citation["source"] for citation in row["evidence"]}):
-            raise ValueError("Оценка требует чтение и цитаты полных findings/verification при наличии")
-        for citation in row["evidence"]:
+            raise ValueError("Оценка требует чтение и цитаты полных findings/verification и первичных оснований")
+        citations = list(row["evidence"])
+        for result in row.get("results", []):
+            identity = result["id"]
+            if not isinstance(identity, str) or not identity.startswith(row["id"] + "/") or identity in result_tasks:
+                raise ValueError("Каждый отдельный результат требует уникальный id основания/номер")
+            if not start < instant(result["at"]) <= end:
+                raise ValueError("Действие вне общего окна суток")
+            if not isinstance(result.get("evidence"), list) or not result["evidence"]:
+                raise ValueError("Каждый результат требует собственные цитаты датировки и итога")
+            primary = candidates[row["id"]].get("primary_source")
+            if primary and primary not in {item["source"] for item in result["evidence"]}:
+                raise ValueError("Результат должен цитировать собственное первичное основание")
+            result_tasks[identity] = candidates[row["id"]]["task_id"]
+            citations.extend(result["evidence"])
+        for citation in citations:
             path, quote = citation["source"], citation["quote"]
             if not isinstance(quote, str) or not quote.strip() or len(quote) > 2000:
                 raise ValueError("Нужна точная цитата до2000 знаков")
             if path not in originals:
                 # Addressable follow-up proof, not recursive discovery. A
                 # returned digest binds the exact bytes opened by the model.
-                root = Path(candidates[row["id"]]["sources"][0]["source"]).parent
+                root = Path(candidates[row["id"]]["root"])
                 resolved = Path(path).resolve(strict=True)
-                if (not resolved.is_relative_to(root)
+                history = candidates[row["id"]].get("history")
+                roots = [root] + ([Path(history).resolve()] if history else [])
+                allowed = next((base for base in roots if resolved.is_relative_to(base)), None)
+                if (allowed is None
                         or any(part in {".runner", "test-runtime", "source", ".git"}
-                               for part in resolved.relative_to(root).parts)
+                               for part in resolved.relative_to(allowed).parts)
                         or resolved.suffix not in {".md", ".json", ".jsonl", ".txt"}):
                     raise ValueError("Дополнительное основание требует адрес внутри задачи и точный SHA256")
                 observed = source(resolved, quote=quote)
@@ -216,14 +429,19 @@ def validate(data: dict, inventory: dict) -> None:
             raise ValueError("Итог относится к исключённому или чужому направлению")
         if not isinstance(row.get("task_ids"), list) or not row["task_ids"]:
             raise ValueError("Итог суток требует подтверждённые работы")
+        if not isinstance(row.get("result_ids"), list) or not row["result_ids"]:
+            raise ValueError("Итог суток требует отдельные подтверждённые результаты")
+        if (any(identity not in result_tasks for identity in row["result_ids"])
+                or sorted(row["task_ids"]) != sorted({result_tasks[identity] for identity in row["result_ids"]})):
+            raise ValueError("Видимые результаты ссылаются на чужие или неподтверждённые работы")
         for key, bound in (("work", 90), ("detail", 600)):
             value = row.get(key)
             if not isinstance(value, str) or not value.strip() or len(value) > bound or len(value.splitlines()) != 1:
                 raise ValueError(f"Итог суток требует короткое поле {key} до {bound} знаков")
         if not isinstance(row.get("outcome_ids"), list):
             raise ValueError("Итог суток требует явную связь с прежними обещаниями")
-        visible.extend(row["task_ids"])
-    if sorted(visible) != sorted(confirmed):
-        raise ValueError("Каждая подтверждённая работа суток должна быть видна ровно один раз")
+        visible.extend(row["result_ids"])
+    if sorted(visible) != sorted(result_tasks):
+        raise ValueError("Каждый подтверждённый результат суток должен быть виден ровно один раз")
     if confirmed and data.get("quiet"):
         raise ValueError("Тихий день скрывает подтверждённые результаты")

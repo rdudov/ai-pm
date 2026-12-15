@@ -490,7 +490,13 @@ class PlanContinuity(unittest.TestCase):
         self.assertEqual(editions[0], original)
         self.assertEqual(editions[1]['previous_event_id'], original['event_id'])
         self.assertEqual(editions[1]['composition']['outcomes'][0]['id'], 'legacy-plan')
-        self.assertIn(json.dumps(original, ensure_ascii=False), provider.call_args.kwargs['input'])
+        sent_packet = json.loads(provider.call_args.kwargs['input'].split('Источник:\n', 1)[1])
+        context = sent_packet['previous_editions'][0]
+        for key in ('body', 'html', 'plans', 'at', 'event_id', 'message_id', 'previous_event_id'):
+            self.assertEqual(context[key], original[key])
+        self.assertNotIn('composition', context)
+        self.assertEqual(context['composition_source']['projection_sha256'],
+                         daily.startup_context.digest_text(daily.startup_context.render(original['composition'])))
         message = BytesParser(policy=policy.default).parsebytes(self.mail.call_args.kwargs['raw_message'])
         for kind in ('plain', 'html'):
             body = message.get_body(preferencelist=(kind,)).get_content()
