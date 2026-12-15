@@ -7,9 +7,11 @@ assessment is bound to source bytes and to the visible results before delivery.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
 from pathlib import Path
+import re
 
 import product_memory
 import product_goal
@@ -260,9 +262,118 @@ def receipt_observations(observations: dict, receipts: dict) -> None:
                 unit["checks"].append(receipt)
 
 
-def collect(moment: datetime, zone: str) -> dict:
-    import process_map_state as observer
+def installation_copy(directory: Path) -> bool:
+    """Verify the existing worker deployment artifact protocol before descent.
+
+    A matching name alone grants no exclusion. The adjacent approved package
+    binds the full revision and the exact bundle; direct proof links bypass
+    discovery and remain mandatory even inside a verified installation copy.
+    """
+    prefix = "worker-backup-"
+    if not directory.name.startswith(prefix):
+        return False
+    revision = directory.name[len(prefix):]
+    if re.fullmatch(r"[0-9a-f]{7,40}", revision) is None:
+        return False
+    package_dir = directory.parent / ("deployment-" + revision)
+    package_path = package_dir / "package.json"
+    if not package_path.exists():
+        return False
+    package = json.loads(read_source(package_path))
+    head = package.get("head", "")
+    approval = package.get("independent_approval", {})
+    if (re.fullmatch(r"[0-9a-f]{40}", head) is None
+            or not head.startswith(revision) or approval.get("head") != head
+            or approval.get("decision") != "approved"):
+        raise ValueError(f"Не подтверждено происхождение установочной копии {directory}")
+    bundle = Path(package["bundle"])
+    if bundle.is_absolute() or len(bundle.parts) != 1 or bundle.name in {".", ".."}:
+        raise ValueError(f"Неверный адрес установочного пакета {package_path}")
+    if hashlib.sha256(read_source(package_dir / bundle)).hexdigest() != package["bundle_sha256"]:
+        raise ValueError(f"Изменён установочный пакет {package_path}")
+    return True
+
+
+def manual_records(directory: Path, start: datetime) -> list[dict]:
+    """Fixed two-level report discovery; unknown or working errors propagate."""
+    product_dir = directory / "product-owner"
+    if not product_dir.is_dir():
+        return []
+    entries = list(product_dir.iterdir())
+    for entry in list(entries):
+        if entry.is_dir() and not entry.is_symlink() and not installation_copy(entry):
+            entries.extend(entry.iterdir())
+    return [{"source": str(entry)} for entry in entries if entry.is_file()
+            and entry.suffix in {".md", ".json", ".jsonl", ".txt"}
+            and entry.stat().st_mtime > start.timestamp()]
+
+
+def window_facts(directory: Path, start: datetime, end: datetime, position: dict) -> tuple[list, dict]:
+    """Reuse a fully read prefix, retaining the earliest possibly relevant page.
+
+    Positions are opaque public-owner values. No timestamp ordering is assumed:
+    all pages from the boundary are read, including late finishes and future
+    timestamps. Earlier windows rebuild; overlapping/later windows reread the
+    retained suffix. Initial preparation and daily suffix keep the same cap.
+    """
     import task_news
+
+    cursors = position["cursors"] if position and instant(position["start"]) <= start else {}
+    events, boundary = [], None
+    for _ in range(MAX_FACT_PAGES):
+        page = task_news.engine_facts(directory, cursors)
+        for event in page["events"]:
+            stamps = [instant(event["fact"][field]) for field in
+                      ("recorded_at", "finished_at", "started_at", "child_started_at")
+                      if event["fact"].get(field)]
+            if boundary is None and any(stamp > start for stamp in stamps):
+                boundary = cursors
+            if any(start < stamp <= end for stamp in stamps):
+                events.append(event)
+        startup_context.require_size(startup_context.render(events),
+                                     startup_context.MAX_PACKET_CHARS, "daily task facts")
+        if not page["more"]:
+            return events, {"start": start.isoformat(),
+                            "cursors": page["cursors"] if boundary is None else boundary}
+        if page["cursors"] == cursors:
+            raise ValueError(f"Неполная страница событий задачи {directory}")
+        cursors = page["cursors"]
+    raise startup_context.InputLimitError(f"События задачи {directory} не помещаются; охват суток неполон")
+
+
+def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None) -> dict:
+    """Commit our own verified positions only after a complete bounded inventory.
+
+    This file contains positions, not events, delivery receipts or task_news
+    acknowledgements. Collection failure leaves its last complete bytes intact.
+    An explicit destination supports isolated read-only inventory verification.
+    """
+    import thread_tick
+
+    path = checkpoint_path or thread_tick.STATE_DIR.parent / "daily-activity.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        repository = str(product_memory.tasks_repo().resolve())
+        positions = {}
+        if path.exists():
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            payload = saved["payload"]
+            if (saved.get("schema_version") != 1 or payload["repository"] != repository
+                    or saved["sha256"] != startup_context.digest_text(startup_context.render(payload))
+                    or not isinstance(payload["positions"], dict)):
+                raise ValueError(f"Повреждена позиция чтения оперативки {path}")
+            positions = payload["positions"]
+        result = _collect(moment, zone, positions)
+        payload = {"repository": repository, "positions": positions}
+        saved = {"schema_version": 1, "payload": payload,
+                 "sha256": startup_context.digest_text(startup_context.render(payload))}
+        product_memory._atomic_write(path, (startup_context.render(saved) + "\n").encode())
+        return result
+
+
+def _collect(moment: datetime, zone: str, positions: dict) -> dict:
+    import process_map_state as observer
     import thread_tick
 
     if moment.tzinfo is None:
@@ -308,20 +419,7 @@ def collect(moment: datetime, zone: str) -> dict:
     candidates = []
     for key, (task, directory) in tasks.items():
         paths = [directory / name for name in REPORTS if (directory / name).exists()]
-        # Manual product checks also have task-local records without a run or
-        # a task_news receipt. List at most two directory levels by address;
-        # never walk archived trees or read unknown bodies here.
-        product_records = []
-        product_dir = directory / "product-owner"
-        if product_dir.is_dir():
-            entries = list(product_dir.iterdir())
-            for entry in list(entries):
-                if entry.is_dir() and not entry.is_symlink():
-                    entries.extend(entry.iterdir())
-            product_records = [{"source": str(entry)}
-                               for entry in entries if entry.is_file()
-                               and entry.suffix in {".md", ".json", ".jsonl", ".txt"}
-                               and entry.stat().st_mtime > start.timestamp()]
+        product_records = manual_records(directory, start)
         # Candidate freshness is deliberately broader than an action's date.
         # A concurrent/future write cannot hide an earlier action in its body.
         probes = paths + [directory / name for name in FACT_PATHS if (directory / name).exists()]
@@ -331,25 +429,7 @@ def collect(moment: datetime, zone: str) -> dict:
         originals = {str(path): source(path) for path in paths}
         if str(directory / "task.md") not in originals:
             raise ValueError(f"Нет первичной постановки {directory / 'task.md'}")
-        events, cursors = [], {}
-        for _ in range(MAX_FACT_PAGES):
-            page = task_news.engine_facts(directory, cursors)
-            # Protocol timestamps only; an event is context, never proof that
-            # the task achieved a result. The composer must read the reports.
-            for event in page["events"]:
-                stamps = [event["fact"].get(field) for field in
-                          ("recorded_at", "finished_at", "started_at", "child_started_at")]
-                if any(start < instant(stamp) <= end for stamp in stamps if stamp):
-                    events.append(event)
-            startup_context.require_size(startup_context.render(events),
-                                         startup_context.MAX_PACKET_CHARS, "daily task facts")
-            if not page["more"]:
-                break
-            if page["cursors"] == cursors:
-                raise ValueError(f"Неполная страница событий задачи {key}")
-            cursors = page["cursors"]
-        else:
-            raise startup_context.InputLimitError(f"События задачи {key} не помещаются; охват суток неполон")
+        events, positions[str(directory)] = window_facts(directory, start, end, positions.get(str(directory), {}))
         candidates.append({"id": key, "title": task["title"], "projects": task.get("projects", []),
                            "sources": list(originals.values()), "events": events,
                            "product_records": startup_context.compact_records(product_records) if product_records else {},

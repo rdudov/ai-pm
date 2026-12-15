@@ -1,5 +1,6 @@
 """Identity/evidence invariants. Meaning and factual quality require live review."""
 import copy
+import hashlib
 from datetime import datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser
@@ -500,3 +501,138 @@ def test_goal_journal_reads_recent_suffix_with_exact_byte_addresses(runtime, mon
     path.write_bytes(raw[:-2]+b'!\n')
     with pytest.raises(ValueError):
         list(activity.goal_journal(NOW-timedelta(days=1)))
+
+
+def deployment(directory):
+    head = 'a' * 40
+    backup = directory / 'product-owner' / ('worker-backup-' + head[:7])
+    backup.mkdir(parents=True)
+    package_dir = backup.parent / ('deployment-' + head[:7])
+    package_dir.mkdir()
+    bundle = package_dir / 'source.bundle'
+    bundle.write_bytes(b'An opaque installation bundle')
+    package = {'head': head, 'bundle': bundle.name,
+               'bundle_sha256': hashlib.sha256(bundle.read_bytes()).hexdigest(),
+               'independent_approval': {'head': head, 'decision': 'approved'}}
+    manifest = package_dir / 'package.json'
+    manifest.write_text(json.dumps(package))
+    return backup, manifest, bundle
+
+
+def test_installation_provenance_precedes_descent_and_names_alone_do_not_exclude(runtime, monkeypatch):
+    directory = task(runtime, 1, NOW-timedelta(days=10))
+    backup, manifest, bundle = deployment(directory)
+    report = backup / 'checked.json'
+    report.write_text('{}')
+    iterdir = Path.iterdir
+    def denied(path):
+        if path == backup:
+            raise PermissionError('unreadable directory')
+        return iterdir(path)
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    activity.collect(NOW, 'UTC')  # exact approved package and bundle establish role
+    saved = manifest.read_bytes()
+    manifest.rename(manifest.with_suffix('.saved'))
+    with pytest.raises(PermissionError):
+        activity.collect(NOW, 'UTC')  # identical backup name, unknown provenance
+    monkeypatch.setattr(Path, 'iterdir', iterdir)
+    inventory = activity.collect(NOW, 'UTC')
+    records = inventory['candidates'][0]['product_records']['directories']
+    assert str(report) in {str(Path(group['directory'])/item['name'])
+                           for group in records for item in group['files']}
+    manifest.write_bytes(saved)
+    bundle.write_bytes(b'Changed bundle')
+    with pytest.raises(ValueError, match='Изменён установочный пакет'):
+        activity.collect(NOW, 'UTC')
+
+
+@pytest.mark.parametrize('kind', ['working', 'unknown', 'direct_goal', 'receipt'])
+def test_working_unknown_and_direct_sources_still_refuse(runtime, monkeypatch, kind):
+    directory = task(runtime, 1)
+    backup, _, _ = deployment(directory)
+    if kind in {'working', 'unknown'}:
+        denied_dir = directory/'product-owner'/('checked' if kind == 'working' else 'worker-backup-bbbbbbb')
+        denied_dir.mkdir()
+        iterdir = Path.iterdir
+        def denied(path):
+            if path == denied_dir: raise PermissionError('working source inaccessible')
+            return iterdir(path)
+        monkeypatch.setattr(Path, 'iterdir', denied)
+        with pytest.raises(PermissionError): activity.collect(NOW, 'UTC')
+        return
+    proof = backup/'checked.json'
+    proof.write_text('{}')
+    if kind == 'direct_goal':
+        goals = product_goal.root(); goals.mkdir()
+        (goals/'01.json').write_text(json.dumps({'id':'01', 'thread':'alpha', 'main_task':1,
+                                                'check': {'src': str(proof)}}))
+        is_file = Path.is_file
+        def denied_file(path):
+            if path == proof: raise PermissionError('primary source inaccessible')
+            return is_file(path)
+        monkeypatch.setattr(Path, 'is_file', denied_file)
+    else:
+        state = {'task_news': {'tasks': {'1': {'last_outcome': {'outcome': {
+            'checked_at': NOW.isoformat(), 'source': str(proof), 'sha256':activity.source(proof)['sha256']}}}}}}
+        (thread_tick.STATE_DIR/'alpha.json').write_text(json.dumps(state))
+        opened = Path.open
+        def denied_open(path, *args, **kwargs):
+            if path == proof: raise PermissionError('primary source inaccessible')
+            return opened(path, *args, **kwargs)
+        monkeypatch.setattr(Path, 'open', denied_open)
+    with pytest.raises(startup_context.InputLimitError): activity.collect(NOW, 'UTC')
+
+
+def test_verified_positions_preserve_unordered_events_overlap_and_source_replacement(runtime, monkeypatch):
+    import task_engine
+    directory = task(runtime, 1)
+    (directory/'.runner').mkdir()
+    path = directory/'.runner/terminal-runs.jsonl'
+    def event(key, stamp): return {'event_id':key, 'recorded_at':stamp.isoformat()}
+    old = [event('old-'+str(i), NOW-timedelta(days=100)) for i in range(960)]
+    recent = [event('left', NOW-timedelta(days=1)), event('inside', NOW-timedelta(hours=2)),
+              event('right', NOW), event('future', NOW+timedelta(seconds=1)),
+              {'event_id':'late', 'started_at':(NOW-timedelta(days=30)).isoformat(),
+               'finished_at':NOW.isoformat()}]
+    path.write_text(''.join(json.dumps(row)+'\n' for row in old+recent))
+    calls = []
+    def public(*args, **kwargs):
+        calls.append(args[1]); return task_engine.facts(*args, **kwargs)
+    monkeypatch.setattr(task_news, 'engine_facts', public)
+    def ids(moment):
+        calls.clear()
+        inventory = activity.collect(moment, 'UTC')
+        return {e['id'] for e in inventory['candidates'][0]['events']}, len(calls)
+    assert ids(NOW) == ({'inside','right','late'}, 31)
+    assert ids(NOW) == ({'inside','right','late'}, 1)
+    # The same late finish is relevant despite an old start and unordered records.
+    assert ids(NOW+timedelta(seconds=1)) == ({'inside','right','future','late'}, 1)
+    assert ids(NOW+timedelta(days=1)) == ({'future'}, 1)  # adjacent open-left boundary
+    assert ids(NOW-timedelta(hours=1)) == ({'left','inside'}, 31)  # earlier window rebuilds
+    path.write_text(json.dumps(event('replacement', NOW))+'\n')
+    assert ids(NOW) == ({'replacement'}, 1)  # public owner reconciles changed source
+
+
+def test_refusal_never_commits_partial_positions_and_retry_rechecks(runtime, monkeypatch):
+    import task_engine
+    directory = task(runtime, 1)
+    (directory/'.runner').mkdir()
+    path = directory/'.runner/terminal-runs.jsonl'
+    monkeypatch.setattr(task_news, 'engine_facts', task_engine.facts)
+    path.write_text(json.dumps({'event_id':'first', 'recorded_at':NOW.isoformat()})+'\n')
+    activity.collect(NOW, 'UTC')
+    checkpoint = thread_tick.STATE_DIR.parent/'daily-activity.json'
+    original = checkpoint.read_bytes()
+    # A genuine >32-page daily suffix must refuse, preserving the verified state.
+    raw = ''.join(json.dumps({'event_id':str(i), 'recorded_at':NOW.isoformat()})+'\n' for i in range(1025))
+    path.write_text(raw)
+    with pytest.raises(startup_context.InputLimitError): activity.collect(NOW, 'UTC')
+    assert checkpoint.read_bytes() == original
+    path.write_text('{broken}\n')
+    with pytest.raises(ValueError): activity.collect(NOW, 'UTC')
+    assert checkpoint.read_bytes() == original
+    path.write_text(json.dumps({'event_id':'retry', 'recorded_at':NOW.isoformat()})+'\n')
+    assert activity.collect(NOW, 'UTC')['candidates'][0]['events'][0]['id'] == 'retry'
+    damaged = json.loads(checkpoint.read_text()); damaged['payload']['positions'] = {}
+    checkpoint.write_text(json.dumps(damaged))
+    with pytest.raises(ValueError, match='Повреждена позиция'): activity.collect(NOW, 'UTC')
