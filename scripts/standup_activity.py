@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 
 import product_memory
 import product_goal
@@ -65,12 +66,22 @@ def read_source(path: Path, *, prefix_bytes: int | None = None) -> bytes:
         raise startup_context.InputLimitError(f"не прочитан источник суток {path}: {error}") from error
 
 
-def source(path: Path, *, quote: str | None = None) -> dict:
+def snapshot_address(snapshot: Path, path: Path, size: int, sha256: str) -> Path:
+    identity = f"{path}\0{size}\0{sha256}".encode()
+    return snapshot / hashlib.sha256(identity).hexdigest()
+
+
+def source(path: Path, *, quote: str | None = None, snapshot: Path | None = None) -> dict:
     raw = read_source(path)
     text = source_text(path, raw)
     if quote is not None and quote not in text:
         raise ValueError(f"Цитата отсутствует в источнике {path}")
-    return {"source": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
+    digest = hashlib.sha256(raw).hexdigest()
+    if snapshot is not None:
+        address = snapshot_address(snapshot, path, len(raw), digest)
+        if not address.exists():
+            address.write_bytes(raw)
+    return {"source": str(path), "sha256": digest,
             "bytes": len(raw), "chars": len(text)}
 
 
@@ -81,11 +92,22 @@ def source_text(path: Path, raw: bytes) -> str:
         raise startup_context.InputLimitError(f"не прочитан источник суток {path}: {error}") from error
 
 
-def read_inventory_source(path: Path, size: int, sha256: str) -> str:
+def read_inventory_source(path: Path, size: int, sha256: str, *, snapshot: Path | None = None) -> str:
     """Open the inventoried bytes for both composition and citation checks."""
     if not 0 <= size <= MAX_SOURCE_BYTES or re.fullmatch(r"[a-f0-9]{64}", sha256) is None:
         raise startup_context.InputLimitError(f"Неверный размер или SHA256 источника суток: {path}")
-    if "#bytes=" in str(path):
+    if snapshot is not None:
+        address = snapshot_address(snapshot, path, size, sha256)
+        try:
+            fd = os.open(address, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+                    raise ValueError("снимок требует полный собственный обычный файл")
+                raw = handle.read(size + 1)
+        except (OSError, ValueError) as error:
+            raise startup_context.InputLimitError(f"Не прочитан снимок источника суток {path}: {error}") from error
+    elif "#bytes=" in str(path):
         raw = read_source(path)
     elif path.suffix == ".json" and path.parent.resolve() == product_goal.root().resolve():
         raw = read_source(path)
@@ -181,7 +203,7 @@ def validate_gmail_delivery(result: dict, root: Path) -> None:
         raise ValueError("Дата или байты квитанции Gmail не совпадают с доставкой")
 
 
-def goal_journal(start: datetime):
+def goal_journal(start: datetime, *, snapshot: Path | None = None):
     """Recent append-ordered owner records; seek past years of earlier history.
 
     product_goal._save writes aware UTC `at` under the goal lock. The suffix is
@@ -208,11 +230,11 @@ def goal_journal(start: datetime):
                 record = json.loads(raw)
                 if instant(record["at"]) <= start:
                     return
-                ref = source(Path(f"{path}#bytes={position},{len(raw)}"))
+                ref = source(Path(f"{path}#bytes={position},{len(raw)}"), snapshot=snapshot)
                 yield record, ref
 
 
-def goal_observations(start: datetime, tasks: dict, directions: dict) -> dict:
+def goal_observations(start: datetime, tasks: dict, directions: dict, *, snapshot: Path | None = None) -> dict:
     """Current/closed sources and each dated transition in the existing journal."""
     goals = {}
     for goal in product_goal.load_all():
@@ -223,9 +245,9 @@ def goal_observations(start: datetime, tasks: dict, directions: dict) -> dict:
     # coverage cannot silently lose such a current record.
     if {path.stem for path in product_goal.root().glob("*.json")} != set(goals):
         raise ValueError("Неполный каталог целей; охват суток неизвестен")
-    records = [(goal, source(product_goal.root() / f"{goal['id']}.json"))
+    records = [(goal, source(product_goal.root() / f"{goal['id']}.json", snapshot=snapshot))
                for goal in goals.values() if goal.get("thread") in directions]
-    for record, ref in goal_journal(start):
+    for record, ref in goal_journal(start, snapshot=snapshot):
         goal = goals.get(str(record["goal"]))
         if goal is None:
             raise ValueError(f"Нет цели из журнала {record['goal']}")
@@ -290,7 +312,7 @@ def goal_observations(start: datetime, tasks: dict, directions: dict) -> dict:
             if key not in tasks:
                 raise ValueError(f"Цель ссылается на отсутствующую задачу {key}")
             units = observations.setdefault(key, {})
-            for proof in [source(path) for path in paths] or [ref]:
+            for proof in [source(path, snapshot=snapshot) for path in paths] or [ref]:
                 # Journal transitions without a separate file share one goal's
                 # chronological reading. Every exact record remains mandatory.
                 identity = proof["source"] if paths or "#bytes=" not in ref["source"] else "goal:" + str(record["id"])
@@ -461,7 +483,8 @@ def window_facts(directory: Path, start: datetime, end: datetime, position: dict
     raise startup_context.InputLimitError(f"События задачи {directory} не помещаются; охват суток неполон")
 
 
-def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None) -> dict:
+def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None,
+            snapshot: Path | None = None) -> dict:
     """Commit our own verified positions only after a complete bounded inventory.
 
     This file contains positions, not events, delivery receipts or task_news
@@ -484,7 +507,7 @@ def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None)
                     or not isinstance(payload["positions"], dict)):
                 raise ValueError(f"Повреждена позиция чтения оперативки {path}")
             positions = payload["positions"]
-        result = _collect(moment, zone, positions)
+        result = _collect(moment, zone, positions, snapshot=snapshot)
         payload = {"repository": repository, "positions": positions}
         saved = {"schema_version": 1, "payload": payload,
                  "sha256": startup_context.digest_text(startup_context.render(payload))}
@@ -492,7 +515,7 @@ def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None)
         return result
 
 
-def _collect(moment: datetime, zone: str, positions: dict) -> dict:
+def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | None) -> dict:
     import process_map_state as observer
     import thread_tick
 
@@ -528,13 +551,13 @@ def _collect(moment: datetime, zone: str, positions: dict) -> dict:
                 if stamp and start < instant(stamp) <= end:
                     if key not in tasks:
                         raise ValueError(f"Квитанция ссылается на отсутствующую задачу {key}")
-                    proof = source(Path(outcome["source"]))
+                    proof = source(Path(outcome["source"]), snapshot=snapshot)
                     if proof["sha256"] != outcome["sha256"]:
                         raise ValueError(f"Источник квитанции изменился: {proof['source']}")
                     receipts.setdefault(key, []).append({"at": stamp, "checkpoint": str(path),
                                                          "direction": name, "proof": proof})
 
-    observations = goal_observations(start, tasks, config)
+    observations = goal_observations(start, tasks, config, snapshot=snapshot)
     receipt_observations(observations, receipts)
     candidates = []
     for key, (task, directory) in tasks.items():
@@ -546,7 +569,7 @@ def _collect(moment: datetime, zone: str, positions: dict) -> dict:
         fresh = any(path.stat().st_mtime > start.timestamp() for path in probes)
         if not fresh and key not in receipts and not product_records and key not in observations:
             continue
-        originals = {str(path): source(path) for path in paths}
+        originals = {str(path): source(path, snapshot=snapshot) for path in paths}
         if str(directory / "task.md") not in originals:
             raise ValueError(f"Нет первичной постановки {directory / 'task.md'}")
         events, positions[str(directory)] = window_facts(directory, start, end, positions.get(str(directory), {}))
@@ -566,7 +589,7 @@ def _collect(moment: datetime, zone: str, positions: dict) -> dict:
     return result
 
 
-def validate(data: dict, inventory: dict) -> None:
+def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> None:
     """Check identities, dated citations and visible coverage; never infer meaning."""
     candidates = assessment_units(inventory)
     decisions = data.get("activity_assessments")
@@ -632,7 +655,7 @@ def validate(data: dict, inventory: dict) -> None:
             else:
                 ref = originals[path]
                 try:
-                    text = read_inventory_source(Path(path), ref["bytes"], ref["sha256"])
+                    text = read_inventory_source(Path(path), ref["bytes"], ref["sha256"], snapshot=snapshot)
                 except startup_context.InputLimitError as error:
                     raise SourceUnavailable(str(error)) from error
                 if quote not in text:
@@ -648,18 +671,27 @@ def validate(data: dict, inventory: dict) -> None:
             raise ValueError("Итог относится к исключённому или чужому направлению")
         if not isinstance(row.get("task_ids"), list) or not row["task_ids"]:
             raise ValueError("Итог суток требует подтверждённые работы")
-        if not isinstance(row.get("result_ids"), list) or not row["result_ids"]:
-            raise ValueError("Итог суток требует отдельные подтверждённые результаты")
-        if (any(identity not in result_tasks for identity in row["result_ids"])
-                or sorted(row["task_ids"]) != sorted({result_tasks[identity] for identity in row["result_ids"]})):
+        conclusions = row.get("conclusions")
+        if "detail" in row or "result_ids" in row or not isinstance(conclusions, list) or not conclusions:
+            raise ValueError("Итог суток требует отдельный видимый вывод для каждого результата")
+        if not all(isinstance(item, dict) and item.keys() == {"result_id", "text"}
+                   and isinstance(item["result_id"], str)
+                   and isinstance(item["text"], str) and item["text"].strip()
+                   and len(item["text"].splitlines()) == 1 for item in conclusions):
+            raise ValueError("Каждый вывод требует id результата и собственный видимый текст")
+        identities = [item["result_id"] for item in conclusions]
+        if (any(identity not in result_tasks for identity in identities)
+                or sorted(row["task_ids"]) != sorted({result_tasks[identity] for identity in identities})):
             raise ValueError("Видимые результаты ссылаются на чужие или неподтверждённые работы")
-        for key, bound in (("work", 90), ("detail", 600)):
-            value = row.get(key)
-            if not isinstance(value, str) or not value.strip() or len(value) > bound or len(value.splitlines()) != 1:
-                raise ValueError(f"Итог суток требует короткое поле {key} до {bound} знаков")
+        work = row.get("work")
+        if not isinstance(work, str) or not work.strip() or len(work) > 90 or len(work.splitlines()) != 1:
+            raise ValueError("Итог суток требует короткое поле work до 90 знаков")
+        parts = [item["text"].strip() for item in conclusions]
+        if len(set(parts)) != len(parts) or len(" ".join(parts)) > 600:
+            raise ValueError("Итог суток требует разные самостоятельные выводы до 600 знаков вместе")
         if not isinstance(row.get("outcome_ids"), list):
             raise ValueError("Итог суток требует явную связь с прежними обещаниями")
-        visible.extend(row["result_ids"])
+        visible.extend(identities)
     if sorted(visible) != sorted(result_tasks):
         raise ValueError("Каждый подтверждённый результат суток должен быть виден ровно один раз")
     if confirmed and data.get("quiet"):
@@ -673,6 +705,7 @@ def main() -> None:
                         metavar=("PATH", "BYTES", "SHA256"))
     mode.add_argument("--gmail-receipt", nargs=5,
                       metavar=("TASK", "PROOF", "BYTES", "SHA256", "MESSAGE_ID"))
+    parser.add_argument("--snapshot", type=Path)
     args = parser.parse_args()
     if args.gmail_receipt:
         task, proof, size, sha256, message_id = args.gmail_receipt
@@ -680,12 +713,12 @@ def main() -> None:
         if root.parent != (product_memory.tasks_repo() / "tasks").resolve():
             raise ValueError("Квитанция Gmail требует каталог задачи")
         path = additional_source(Path(proof), [root])
-        if not cites_gmail_id(read_inventory_source(path, int(size), sha256), message_id):
+        if not cites_gmail_id(read_inventory_source(path, int(size), sha256, snapshot=args.snapshot), message_id):
             raise ValueError("Цитируемый отчёт задачи не содержит идентификатор письма")
         print(json.dumps(gmail_receipt(message_id), ensure_ascii=False))
         return
     for path, size, sha256 in args.source:
-        text = read_inventory_source(Path(path), int(size), sha256)
+        text = read_inventory_source(Path(path), int(size), sha256, snapshot=args.snapshot)
         print(json.dumps({"source": path, "text": text}, ensure_ascii=False))
 
 
