@@ -205,7 +205,7 @@ def prompt(packet: dict, local_date: str) -> str:
 Можно объединять связанные работы, сохранив все итоги видимыми.
 daily_activity — отдельная полная выборка кандидатов, НЕ список выполненного.
 Для КАЖДОГО кандидата открой первичные источники из sources, в том числе полный
-findings/verification и датированное основание в trace/квитанции. Манифест не чтение.
+findings/verification при наличии и нужное датированное основание. Манифест не чтение.
 product_records — группы свежих материалов продакта внутри той же задачи.
 Полный адрес — абсолютный directory плюс имя из списка строк files.
 Открой относящиеся первичные проверки/установку/доставку, даже без прогона и
@@ -215,9 +215,14 @@ observations.id: это независимые первичные основан
 закрытые цели, каждое датированное событие их существующего журнала и результаты
 проверок/установки/доставки из квитанций task_news. checks содержит время проверки
 и адрес её checkpoint. Одинаковый первичный адрес цели и квитанции объединён.
-sources кандидатов и observations, а также primary_source — id из общего source_catalog: адрес
-собирается как directory/name. Открой все sources основания, процитируй каждый.
-Адрес #bytes=смещение,длина означает ровно эти байты журнала, не весь архив.
+sources кандидатов и observations, а также primary_source — id из общего source_catalog.
+Адрес собирается как directory/name. Для файлов описи открывай только зафиксированные байты:
+python3 scripts/standup_activity.py --source 'точный адрес' BYTES SHA256
+Подставь bytes и sha256 из записи источника. Повторяй --source для небольшой группы.
+Каждая строка ответа — JSON с source и text. Избегай обрезки вывода, при ней читай меньшей группой.
+Цитируй text, не дописанное текущее тело. Сохрани исходный адрес, включая #bytes=смещение,длина.
+Процитируй findings/verification кандидата и все sources каждого observations.
+Другие источники нужны, когда без них нельзя установить датировку и итог.
 В record.src может быть текстовая ссылка; разреши её по контексту оригинала.
 Каталог нужной прежней версии — goal_history_root/observations.history этой цели:
 читай адресно, не обходи все архивы. Возвращай SHA256 дополнительных полных источников.
@@ -334,6 +339,9 @@ def compose(packet: dict, local_date: str) -> dict:
             apply_job_news(data, packet)
             validate_composition(data, packet.get("previous_editions", []), packet.get("daily_activity"))
             return data
+        except standup_activity.SourceUnavailable:
+            # Rewriting the answer cannot restore the verified source bytes.
+            raise
         except (ValueError, KeyError, TypeError) as error:
             if attempt:
                 raise
@@ -375,7 +383,7 @@ def table_rows(data: dict, *, planned: bool | None = None) -> list[list[str]]:
             f"{STATUS_MARKS[outcomes[key]['status']]} {outcomes[key]['detail']}" +
             (f"; {outcomes[key]['deadline']}; {outcomes[key]['approach']}"
              if outcomes[key]['status'] == 'перенесено' else '')
-            for key in row["outcome_ids"]) or "новое"
+            for key in row["outcome_ids"]) or "—"
         plans = [data["plans"][index] for index in row["plan_indexes"]]
         rows.append([row["work"], yesterday,
                      "; ".join(f"{p['action']} → {p['result']}" for p in plans) or "—",
@@ -619,7 +627,7 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         print(f"[daily {stage}] {type(error).__name__}: {error}", file=sys.stderr)
         reason = str(error) if isinstance(error, (startup_context.InputLimitError, RuntimeError)) else (
             "Не удалось прочитать источники; подробности — в журнале службы."
-            if stage == "sources" else
+            if stage == "sources" or isinstance(error, standup_activity.SourceUnavailable) else
             "Модель не вернула готовую оперативку; подробности — в журнале службы.")
         failure = record_failure(moment, stage, reason, code=type(error).__name__)
         # A failed composer cannot explain its own absence. Use the same daily

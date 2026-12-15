@@ -252,12 +252,16 @@ def require_current_size(text: str, limit: int, name: str) -> None:
                            "сократите текущее состояние, сохранив обязательства; запись отказана")
 
 
+def archive_address(path: Path, directory: Path, sha256: str) -> Path:
+    return directory / f"{path.stem}-{sha256}{path.suffix}"
+
+
 def archive_current(path: Path, directory: Path) -> Path | None:
     """Preserve exact previous bytes before replacement; content addresses never change."""
     if not path.exists():
         return None
     raw = path.read_bytes()
-    target = directory / f"{path.stem}-{hashlib.sha256(raw).hexdigest()}{path.suffix}"
+    target = archive_address(path, directory, hashlib.sha256(raw).hexdigest())
     if target.exists():
         if target.read_bytes() != raw:
             raise ContentError(f"исторический адрес изменён: {target}")

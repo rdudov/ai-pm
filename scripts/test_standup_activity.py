@@ -206,6 +206,62 @@ def test_changed_sources_and_unread_results_cannot_pass(runtime):
         activity.validate(value, inventory)
 
 
+def test_appended_report_keeps_earlier_bytes_and_next_collection_reads_addition(runtime):
+    directory = task(runtime, 1)
+    report = directory / "verification.md"
+    before = activity.collect(NOW, "UTC")
+    answer = document(before)
+    later = NOW + timedelta(hours=1)
+    addition = f"{later.isoformat()} Проверка дополнительных данных дала другой результат."
+    report.write_text(report.read_text() + addition + "\n")
+    activity.validate(answer, before)
+
+    answer["activity_assessments"][0]["results"][0]["evidence"][0] = {
+        "source": str(report), "quote": addition}
+    with pytest.raises(ValueError, match="Цитата отсутствует в байтах описи"):
+        activity.validate(answer, before)
+
+    after = activity.collect(later, "UTC")
+    answer = document(after)
+    answer["activity_assessments"][0]["results"][0]["at"] = later.isoformat()
+    activity.validate(answer, after)
+    assert any(addition in citation["quote"] for citation in answer["activity_assessments"][0]["evidence"])
+
+
+def test_goal_replacement_uses_exact_owner_archive_and_refuses_corruption(runtime):
+    goal = product_goal.root() / "0042.json"
+    goal.parent.mkdir()
+    goal.write_text('{"id":"0042","state":"old"}\n')
+    expected = activity.source(goal)
+    archived = product_memory.archive_current(goal, goal.parent / "history" / goal.stem)
+    goal.write_text('{"id":"0042","state":"new"}\n')
+    assert activity.read_inventory_source(goal, expected["bytes"], expected["sha256"]) == archived.read_text()
+
+    goal.write_text('{"id":"0043","state":"new"}\n')
+    with pytest.raises(startup_context.InputLimitError, match="Повреждена текущая цель"):
+        activity.read_inventory_source(goal, expected["bytes"], expected["sha256"])
+    goal.write_text('{"id":"0042","state":"new"}\n')
+    archived.write_text(archived.read_text() + "\n")
+    with pytest.raises(startup_context.InputLimitError, match="Не совпадают байты"):
+        activity.read_inventory_source(goal, expected["bytes"], expected["sha256"])
+    goal.unlink()
+    with pytest.raises(startup_context.InputLimitError, match="не прочитан"):
+        activity.read_inventory_source(goal, expected["bytes"], expected["sha256"])
+
+
+def test_unrecoverable_inventory_drift_does_not_retry_composition(runtime, monkeypatch):
+    directory = task(runtime, 1)
+    inventory = activity.collect(NOW, "UTC")
+    answer = document(inventory)
+    report = directory / "verification.md"
+    report.write_text("!" + report.read_text()[1:])
+    provider = mock.Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(answer), ""))
+    monkeypatch.setattr(daily.subprocess, "run", provider)
+    with pytest.raises(activity.SourceUnavailable, match="Не совпадают байты"):
+        daily.compose({"daily_activity": inventory}, "2026-12-15")
+    provider.assert_called_once()
+
+
 def test_same_work_multiple_traces_requires_one_confirmed_owner(runtime):
     task(runtime, 1); task(runtime, 2)
     inventory = activity.collect(NOW, 'UTC'); value = document(inventory)
@@ -254,6 +310,7 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
         body = msg.get_body(preferencelist=(kind,)).get_content()
         assert 'За сутки:' in body and 'UTC' in body
         assert 'следующих шагов 1' in body
+        assert 'новое' not in body
         for row in value['daily_results']: assert body.count(row['detail']) == 1
     with outbound.Ledger() as ledger:
         actual = ledger.thread('portfolio')['daily_editions'][-1]
@@ -437,7 +494,7 @@ def test_goal_source_bytes_and_missing_goal_refuse_instead_of_quiet(runtime):
     path.write_text(json.dumps({'id':'01','thread':'alpha','main_task':1,'closed':None}))
     inventory=activity.collect(NOW,'UTC');value=document(inventory)
     path.write_text(path.read_text()+' ')
-    with pytest.raises(ValueError,match='изменился'):
+    with pytest.raises(activity.SourceUnavailable, match="не прочитан.*history"):
         activity.validate(value,inventory)
 
 
