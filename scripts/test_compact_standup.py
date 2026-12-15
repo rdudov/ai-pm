@@ -72,7 +72,7 @@ class CompactContract(unittest.TestCase):
         daily.validate_composition(value, [dict(plans=previous)])
         plain = daily.render_plain(value)
         for i in range(8): self.assertEqual(plain.count(f'Итог {i}'), 1)
-        self.assertIn('в работе 1', plain)
+        self.assertIn('следующих шагов 1', plain)
         for ids in ([], ['old-0', 'old-0'], ['foreign']):
             bad = copy.deepcopy(value); bad['rows'][0]['outcome_ids'] = ids
             with self.assertRaises(ValueError): daily.validate_composition(bad, [dict(plans=previous)])

@@ -20,6 +20,7 @@ import plain_russian  # noqa: E402
 import product_memory  # noqa: E402
 import startup_context  # noqa: E402
 import regular_jobs  # noqa: E402
+import standup_activity  # noqa: E402
 
 HOME = Path(__file__).resolve().parents[1]
 ROUTER = HOME / "scripts" / "claude_product_owner.py"
@@ -44,6 +45,7 @@ def source_packet(moment: datetime) -> dict:
               "threads": value.pop("thread_states"), **value,
               "wake_health": wake_health(),
               "regular_jobs": regular_jobs.collect(moment),
+              "daily_activity": standup_activity.collect(moment, str(LOCAL_ZONE)),
               "recent_letters": startup_context.fit(
                   recent, startup_context.reference(recent, str(outbound.LEDGER)),
                   20_000, "daily recent letters")}
@@ -76,6 +78,7 @@ def mechanically_empty(packet: dict) -> bool:
     return not ((plan.strip() if isinstance(plan, str) else plan)
                 or any(value.strip() if isinstance(value, str) else value
                        for value in packet["snapshots"].values())
+                or packet.get("daily_activity", {}).get("candidates")
                 or packet.get("regular_jobs") or packet.get("wake_health") or packet.get("active_goals") or any(
         any(report.get(key) for key in report if key not in {"thread", "title"})
         for report in packet["threads"].values()))
@@ -113,6 +116,26 @@ def previous_editions(legacy_path: Path | None = None) -> list[dict]:
     return [{**latest, "body": body, "plans": plans}]
 
 
+def edition_context(editions: list[dict]) -> list[dict]:
+    """Keep full letters/promises; address the repeated internal composition.
+
+    This is an input projection only. The ledger, original composition, both
+    MIME bodies, receipts and retention remain untouched.
+    """
+    projected = []
+    for index, edition in enumerate(editions):
+        value = dict(edition)
+        composition = edition.get("composition", {})
+        if "composition" in edition:
+            del value["composition"]
+            value["composition_source"] = startup_context.reference(
+                composition,
+                f"{outbound.LEDGER}#/threads/portfolio/daily_editions/{index}/composition",
+                read_before_decision=False, historical=True)
+        projected.append(value)
+    return projected
+
+
 
 def validate_plans(plans) -> None:
     keys = {"product", "action", "result", "deadline"}
@@ -122,7 +145,7 @@ def validate_plans(plans) -> None:
         raise ValueError("Каждый шаг требует действие, результат и срок")
 
 
-def validate_composition(data: dict, editions: list[dict]) -> None:
+def validate_composition(data: dict, editions: list[dict], activity: dict | None = None) -> None:
     validate_plans(data["plans"])
     previous = editions[-1].get("plans", []) if editions else []
     ids = [row["id"] for row in previous]
@@ -144,7 +167,11 @@ def validate_composition(data: dict, editions: list[dict]) -> None:
                (old["action"].strip().casefold(), old.get("result", row["result"]).strip().casefold()) for old in previous):
             raise ValueError("Повтор плана требует другого подхода или вопроса владельцу")
     validate_compact(data)
-    text = json.dumps(data, ensure_ascii=False).casefold()
+    if activity is not None:
+        standup_activity.validate(data, activity)
+    # Source quotations and assessment reasons are internal evidence, not prose
+    # to be rewritten by the human-language guard.
+    text = json.dumps({k: v for k, v in data.items() if k != "activity_assessments"}, ensure_ascii=False).casefold()
     if any(phrase in text for phrase in EMPTY_NEGATIVES):
         raise ValueError("Препятствие нужно превратить в действие или вопрос")
 
@@ -154,17 +181,84 @@ def prompt(packet: dict, local_date: str) -> str:
 {{"intro":"коротко о предшественнике", "headline":"главное событие для темы",
 "outcomes":[{{"id":"прежний id","status":"получилось|частично|перенесено|снято",
 "detail":"краткий итог","deadline":"при переносе — когда","approach":"другой путь"}}],
-"plans":[{{"product":"работа (номер задачи)","action":"действие","result":"результат","deadline":"срок"}}],
-"rows":[{{"work":"работа (номер задачи)","outcome_ids":["прежний id"],"plan_indexes":[0]}}],
+"plans":[{{"product":"предмет работы без внутренних номеров","action":"действие","result":"результат","deadline":"срок"}}],
+"rows":[{{"work":"предмет работы без внутренних номеров","outcome_ids":["прежний id"],"plan_indexes":[0]}}],
+"activity_assessments":[{{"id":"id кандидата ИЛИ его observations из daily_activity","disposition":"result|no_change|outside_scope|duplicate|insufficient",
+"reason":"что установлено по фактам",
+"duplicate_of":"id подтверждённой работы для duplicate",
+"evidence":[{{"source":"точный адрес из sources основания","quote":"дословный фрагмент первичного источника"}}],
+"results":[{{"id":"id основания/порядковый номер","at":"ISO8601 с зоной",
+"evidence":[{{"source":"точный адрес","quote":"дословные датировка и результат"}}]}}]}}],
+"daily_results":[{{"direction":"ключ действующего направления из daily_activity.directions",
+"task_ids":["id задач этих результатов"],"result_ids":["id отдельных результатов из assessments.results"],
+"work":"предмет работы без внутренних номеров",
+"detail":"конкретное изменение или что проверили и чем кончилось; продолжение или препятствие",
+"outcome_ids":["прежние обещания, чей итог уже показан этим пунктом"]}}],
 "extras":["важная новость"],"removed":[],"waiting":["понятное важное ожидание"],
 "waiting_count":0,"quiet":false,
 "questions":[{{"question":"выбор","recommendation":"совет","tradeoff":"цена"}}]}}
 Инициативы: пустой список допустим; инициатив и новостей может быть ноль.
-Порядок: загрузка; вопросы; главное (до трёх); таблица до восьми строк;
+Порядок: загрузка; вопросы; главное (до трёх); За сутки по направлениям; таблица до восьми строк;
 важные ожидания отдельными пунктами; снятое при наличии. Каждая ячейка до 90 знаков.
 Каждый прежний id получает ровно один outcomes. Каждый итог кроме снятого
-покажи ровно в одной rows.outcome_ids, каждый новый шаг — в rows.plan_indexes.
+покажи ровно в одной rows.outcome_ids либо daily_results.outcome_ids, каждый новый шаг — в rows.plan_indexes.
 Можно объединять связанные работы, сохранив все итоги видимыми.
+daily_activity — отдельная полная выборка кандидатов, НЕ список выполненного.
+Для КАЖДОГО кандидата открой первичные источники из sources, в том числе полный
+findings/verification и датированное основание в trace/квитанции. Манифест не чтение.
+product_records — группы свежих материалов продакта внутри той же задачи.
+Полный адрес — абсолютный directory плюс имя из списка строк files.
+Открой относящиеся первичные проверки/установку/доставку, даже без прогона и
+квитанции task_news. Их свежесть — повод читать, а не готовый результат.
+Дай ровно одну activity_assessments для кандидата и отдельно для КАЖДОГО его
+observations.id: это независимые первичные основания, включая действующие,
+закрытые цели, каждое датированное событие их существующего журнала и результаты
+проверок/установки/доставки из квитанций task_news. checks содержит время проверки
+и адрес её checkpoint. Одинаковый первичный адрес цели и квитанции объединён.
+sources кандидатов и observations, а также primary_source — id из общего source_catalog: адрес
+собирается как directory/name. Открой все sources основания, процитируй каждый.
+Адрес #bytes=смещение,длина означает ровно эти байты журнала, не весь архив.
+В record.src может быть текстовая ссылка; разреши её по контексту оригинала.
+Каталог нужной прежней версии — goal_history_root/observations.history этой цели:
+читай адресно, не обходи все архивы. Возвращай SHA256 дополнительных полных источников.
+Сверь хронологию всех результатов одной работы: более раннее основание не
+заменяет позднее. Повтор одного результата из другого источника отметь duplicate,
+но новое измерение, проверка, установка или изменённый вывод — отдельный результат.
+Цитата до2000 знаков, не копия всего отчёта. Если для датировки или результата
+нужно открыть первичное основание по ссылке из отчёта внутри той же задачи,
+читай адресно (md/json/jsonl/txt), добавь в evidence source/quote и sha256 полных
+прочитанных байтов. Копии репозиториев, test-runtime, .runner и транскрипты детей
+не читать. Ошибка чтения обязательного основания означает insufficient.
+Не делай вывод
+о работе по названию, status, дате создания, mtime, правке плана, пустому шаблону,
+рутинной отметке или прежнему неизменному ожиданию. Выбор по смыслу — твоя работа
+по полному контексту. Учитывай все направления установки; исключённые не возвращай.
+Явная проектная связь и первичные источники важнее похожего названия.
+result требует непустой results: каждое отличающееся действие и его итог отдельно,
+со своим id основания/номер, временем и цитатами. Другие dispositions имеют results:[].
+Для каждого результата нужно датированное действие И его конкретный итог в общем окне
+daily_activity.window (начало открыто, конец включён; это24часа, не дата создания).
+Отрицательный опыт, частичный результат, проверка/установка продакта, доставка,
+давняя или дочерняя задача, остановка после работы и работа без прогона тоже могут
+дать результат. Событие прогона само по себе этого не доказывает. at — время действия
+по источнику; процитируй и датировку, и результат. no_change требует подтверждённое
+отсутствие результата; outside_scope — принадлежность исключённой области;
+duplicate — только ещё один след ТОЙ ЖЕ работы со ссылкой duplicate_of на result.
+Если факт не удаётся установить, insufficient: неполноту нельзя выдавать за тишину.
+Каждый results.id покажи ровно один раз в daily_results.result_ids. task_ids —
+точно задачи этих результатов; задача может встречаться в нескольких пунктах,
+если выводы отличаются. Связанные выводы допустимо объединять без их потери.
+Первые N, восемь строк
+плана, старые письма, каталог треда, цели и ссылки плана охват не ограничивают.
+Каждая работа по памяти должна иметь свой понятный вывод. Связанные результаты
+можно объединить, сохранив каждый отдельный вывод. work до90, detail до600 знаков,
+одна строка. Различай опыт, установленное и недоказанное. Номера, пути, имена
+проверяющих и служебные поля в видимый текст не переносить.
+Один итог не повторяй в Главное, За сутки и таблице: если он закрывает прежнее
+обещание, свяжи его через daily_results.outcome_ids и убери этот id из rows.
+Завершённое за сутки показывай в итогах; rows нового выпуска оставь для будущих
+действий. Короткий план не ограничивает число итогов за сутки. Число plans означает
+только будущие шаги, не число работ за сутки. quiet запрещён при наличии result.
 Вчера: ✓ получилось, ◐ частично, → перенесено; снятое с ✗ отдельно.
 План называет действие, результат и срок; второй день без продвижения требует
 другого подхода или вопроса. Один изменённый срок другим подходом не считается.
@@ -186,7 +280,8 @@ waiting_count — общее число внешних ожиданий, вкл�
 regular_jobs — первичный журнал регулярных работ. Обязательные факты дверь
 добавляет в Главное сама: учитывай их в пределе трёх, не дублируй.
 Не прячь простыню в intro, вопросы или ожидания; никаких хешей, попыток и
-проверяющих. Прежний полный выпуск и promises находятся в previous_editions.
+проверяющих. Прежний полный выпуск и promises находятся в previous_editions;
+внутренний разбор доступен адресно в composition_source, оригиналы сохранены.
 Не выдумывай факты; прочитай полный текущий план и относящиеся оригиналы.
 wake_health дверь добавит в ожидания; это не сделанная работа.
 {plain_russian.as_bullet()}
@@ -195,7 +290,7 @@ wake_health дверь добавит в ожидания; это не сдел�
 """
 
 
-def parse_composition(text: str, editions: list[dict] | None = None) -> dict:
+def parse_composition(text: str, editions: list[dict] | None = None, activity: dict | None = None) -> dict:
     decoder = json.JSONDecoder()
     for index, character in enumerate(text):
         if character != "{":
@@ -218,7 +313,7 @@ def parse_composition(text: str, editions: list[dict] | None = None) -> dict:
                    (("outcomes", ("id", "status", "detail")),
                     ("questions", ("question", "recommendation", "tradeoff"))) for x in value[name]):
             continue
-        validate_composition(value, editions or [])
+        validate_composition(value, editions or [], activity)
         return value
     raise ValueError("product owner did not return the daily standup JSON contract")
 
@@ -235,9 +330,9 @@ def compose(packet: dict, local_date: str) -> dict:
             import thread_tick
             raise RuntimeError(thread_tick.engine_failure(result, "daily"))
         try:
-            data = parse_composition(result.stdout or "", packet.get("previous_editions", []))
+            data = parse_composition(result.stdout or "", packet.get("previous_editions", []), packet.get("daily_activity"))
             apply_job_news(data, packet)
-            validate_composition(data, packet.get("previous_editions", []))
+            validate_composition(data, packet.get("previous_editions", []), packet.get("daily_activity"))
             return data
         except (ValueError, KeyError, TypeError) as error:
             if attempt:
@@ -270,10 +365,12 @@ def ends_sentence(text: str) -> str:
 STATUS_MARKS = {"получилось": "✓", "частично": "◐", "перенесено": "→"}
 
 
-def table_rows(data: dict) -> list[list[str]]:
+def table_rows(data: dict, *, planned: bool | None = None) -> list[list[str]]:
     outcomes = {row["id"]: row for row in data["outcomes"]}
     rows = []
     for row in data["rows"]:
+        if planned is not None and bool(row["plan_indexes"]) != planned:
+            continue
         yesterday = "; ".join(
             f"{STATUS_MARKS[outcomes[key]['status']]} {outcomes[key]['detail']}" +
             (f"; {outcomes[key]['deadline']}; {outcomes[key]['approach']}"
@@ -317,7 +414,8 @@ def validate_compact(data: dict) -> None:
         for key in ("question", "recommendation", "tradeoff"):
             bounded(question[key], 180)
     expected = [row["id"] for row in data["outcomes"] if row["status"] != "снято"]
-    actual, indexes = [], []
+    actual = [key for row in data.get("daily_results", []) for key in row["outcome_ids"]]
+    indexes = []
     for row in data["rows"]:
         if not isinstance(row, dict) or not isinstance(row.get("outcome_ids"), list) or not isinstance(row.get("plan_indexes"), list):
             raise ValueError("Строка требует связи с итогами и планом")
@@ -336,7 +434,7 @@ def validate_compact(data: dict) -> None:
 
 
 def load_line(data: dict) -> str:
-    return f"Загрузка: в работе {len(data['plans'])} · всего ждут событий {data['waiting_count']}"
+    return f"Загрузка: следующих шагов {len(data['plans'])} · всего ждут событий {data['waiting_count']}"
 
 
 def quiet_line(data: dict) -> str:
@@ -347,6 +445,21 @@ def waiting_items(data: dict) -> list[str]:
     """Old saved editions retain their scalar; new compositions require a list."""
     value = data['waiting']
     return ([value] if value else []) if isinstance(value, str) else value
+
+
+def result_groups(data: dict) -> dict[str, list[str]]:
+    groups = {}
+    for row in data.get("daily_results", []):
+        title = data["activity_directions"][row["direction"]]
+        groups.setdefault(title, []).append(f"{row['work']}: {row['detail']}")
+    return groups
+
+
+def result_heading(data: dict) -> str:
+    window = data["activity_window"]
+    start, end = (datetime.fromisoformat(window[key]).astimezone(timezone.utc)
+                  for key in ("start", "end"))
+    return f"За сутки: {start:%d.%m %H:%M} — {end:%d.%m %H:%M} UTC"
 
 
 def render_plain(data: dict) -> str:
@@ -363,9 +476,16 @@ def render_plain(data: dict) -> str:
             for i, q in enumerate(data['questions'], 1)]
     if data['extras']:
         parts += ["", "Главное"] + [f"- {x}" for x in data['extras']]
-    if data['rows']:
+    if data.get("daily_results"):
+        parts += ["", result_heading(data)]
+        for title, items in result_groups(data).items():
+            parts += [title] + [f"- {item}" for item in items]
+    prior = table_rows(data, planned=False)
+    if prior:
+        parts += ["", "Итоги прежнего плана"] + [f"- {row[0]}: {row[1]}" for row in prior]
+    if table_rows(data, planned=True):
         parts += ["", "В работе", "Работа | Вчера | Сегодня → результат | Срок"]
-        parts += [' | '.join(row) for row in table_rows(data)]
+        parts += [' | '.join(row) for row in table_rows(data, planned=True)]
     parts += waits
     if removed_rows(data):
         parts += ["", "Снято: " + "; ".join(removed_rows(data))]
@@ -388,10 +508,18 @@ def render_html(data: dict) -> str:
                 for q in data['questions']) + '</ol>'
         if data['extras']:
             content += '<h2>Главное</h2><ul>' + ''.join(f'<li>{escape(x)}</li>' for x in data['extras']) + '</ul>'
-        if data['rows']:
+        if data.get("daily_results"):
+            content += f'<h2>{escape(result_heading(data))}</h2>'
+            for title, items in result_groups(data).items():
+                content += f'<h3>{escape(title)}</h3><ul>' + ''.join(f'<li>{escape(item)}</li>' for item in items) + '</ul>'
+        prior = table_rows(data, planned=False)
+        if prior:
+            content += '<h2>Итоги прежнего плана</h2><ul>' + ''.join(
+                f'<li>{escape(row[0])}: {escape(row[1])}</li>' for row in prior) + '</ul>'
+        if table_rows(data, planned=True):
             content += '<h2>В работе</h2><table><thead><tr>' + ''.join(
                 f'<th>{x}</th>' for x in ('Работа', 'Вчера', 'Сегодня → результат', 'Срок')) + '</tr></thead><tbody>'
-            content += ''.join('<tr>' + ''.join(f'<td>{escape(cell)}</td>' for cell in row) + '</tr>' for row in table_rows(data))
+            content += ''.join('<tr>' + ''.join(f'<td>{escape(cell)}</td>' for cell in row) + '</tr>' for row in table_rows(data, planned=True))
             content += '</tbody></table>'
         content += waits
         if removed_rows(data):
@@ -400,7 +528,7 @@ def render_html(data: dict) -> str:
 <meta name=viewport content="width=device-width, initial-scale=1">
 <style>body{{margin:0;color:#202124;font:16px/1.45 Arial,sans-serif}}
 .card{{max-width:1000px;margin:auto;padding:20px;overflow-wrap:anywhere}}
-h1{{font-size:24px}}h2{{font-size:18px;margin:20px 0 8px}}li{{margin:6px 0}}
+h1{{font-size:24px}}h2{{font-size:18px;margin:20px 0 8px}}h3{{font-size:16px;margin:12px 0 6px}}li{{margin:6px 0}}
 table{{border-collapse:collapse;width:100%;table-layout:fixed;font-size:14px}}
 th,td{{text-align:left;vertical-align:top;border-bottom:1px solid #ddd;padding:8px 5px}}
 th:last-child,td:last-child{{width:14%}}
@@ -467,7 +595,7 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
     stage = "sources"
     try:
         packet = source_packet(moment)
-        packet["previous_editions"] = previous_editions(legacy_path)
+        packet["previous_editions"] = edition_context(previous_editions(legacy_path))
         if mechanically_empty(packet) and not any(x.get("plans") for x in packet["previous_editions"][-1:]):
             if pending:
                 return {**pending, "deferred": True}
@@ -475,7 +603,11 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         startup_context.require_size(startup_context.render(packet), startup_context.MAX_PACKET_CHARS, "daily packet")
         stage = "composition"
         data = compose(packet, local.date().isoformat())
-        validate_composition(data, packet["previous_editions"])
+        validate_composition(data, packet["previous_editions"], packet.get("daily_activity"))
+        if packet.get("daily_activity") is not None:
+            data["activity_window"] = packet["daily_activity"]["window"]
+            data["activity_directions"] = {key: value["title"] for key, value in
+                                           packet["daily_activity"]["directions"].items()}
         labels = {x["id"]: x["product"] for x in
                   (packet["previous_editions"][-1]["plans"] if packet["previous_editions"] else [])}
         for row in data["outcomes"]:
@@ -483,7 +615,7 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         for index, row in enumerate(data["plans"], 1):
             row["id"] = f"{event_id}:{index}"
     except (startup_context.InputLimitError, product_memory.ContentError,
-            RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as error:
+            RuntimeError, ValueError, KeyError, TypeError, OSError, ImportError, subprocess.TimeoutExpired) as error:
         print(f"[daily {stage}] {type(error).__name__}: {error}", file=sys.stderr)
         reason = str(error) if isinstance(error, (startup_context.InputLimitError, RuntimeError)) else (
             "Не удалось прочитать источники; подробности — в журнале службы."

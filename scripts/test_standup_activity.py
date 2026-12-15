@@ -1,0 +1,638 @@
+"""Identity/evidence invariants. Meaning and factual quality require live review."""
+import copy
+import hashlib
+from datetime import datetime, timedelta, timezone
+from email import policy
+from email.parser import BytesParser
+import json
+import os
+from pathlib import Path
+import subprocess
+from unittest import mock
+
+import pytest
+
+import daily_standup as daily
+import outbound
+import process_map_state as observer
+import product_memory
+import product_goal
+import standup_activity as activity
+import startup_context
+import task_news
+import thread_tick
+
+NOW = datetime(2026, 12, 15, 7, tzinfo=timezone.utc)
+CONFIG = {"threads": {"alpha": {"title": "Направление", "projects": ["alpha"]}}}
+
+
+def facts(*args):
+    return {"events": [], "cursors": {}, "more": False}
+
+
+@pytest.fixture
+def runtime(tmp_path, monkeypatch):
+    (tmp_path / 'tasks').mkdir()
+    (tmp_path / 'state').mkdir()
+    monkeypatch.setattr(product_memory, 'tasks_repo', lambda: tmp_path)
+    monkeypatch.setattr(product_memory, 'installation', lambda: copy.deepcopy(CONFIG))
+    monkeypatch.setattr(product_goal, 'root', lambda: tmp_path / 'goals')
+    monkeypatch.setattr(thread_tick, 'STATE_DIR', tmp_path / 'state')
+    monkeypatch.setattr(task_news, 'engine_facts', facts)
+    catalogue = []
+    def query(args, limit=60, *, strict=False):
+        assert args == ['--status', 'all'] and limit is None and strict
+        return catalogue
+    monkeypatch.setattr(observer, 'query_tasks', query)
+    return tmp_path, catalogue
+
+
+def task(runtime, number, stamp=None):
+    root, catalogue = runtime
+    directory = root / 'tasks' / f'{number}-example'
+    directory.mkdir()
+    catalogue.append({'id': number, 'title': 'Работа', 'path': str(directory),
+                      'date': '2020-01-01', 'status': 'completed', 'projects': ['data/projects/alpha/project.md']})
+    for name in ('task.md', 'findings.md', 'verification.md', 'trace.md'):
+        p = directory / name
+        p.write_text(f'{NOW.isoformat()} {name}: измерен результат на копии, без установки.\n')
+        at = (stamp or NOW - timedelta(seconds=1)).timestamp()
+        os.utime(p, (at, at))
+    return directory
+
+
+def document(inventory, disposition='result'):
+    decisions, results = [], []
+    units = activity.assessment_units(inventory)
+    for candidate in units.values():
+        evidence = [{'source': ref['source'], 'quote': activity.read_source(Path(ref['source'])).decode()}
+                    for ref in candidate['sources']]
+        decisions.append({'id': candidate['id'], 'disposition': disposition,
+                          'reason': 'Прочитаны датированные первичные результаты.',
+                          'evidence': evidence, 'results': ([{'id':candidate['id']+'/1',
+                              'at':NOW.isoformat(), 'evidence':copy.deepcopy(evidence)}]
+                              if disposition == 'result' else [])})
+        if disposition == 'result':
+            results.append({'direction': 'alpha', 'task_ids': [candidate['task_id']],
+                            'result_ids':[candidate['id']+'/1'],
+                            'work': 'Измерение', 'detail': f'Получен результат варианта {candidate["id"]}.',
+                            'outcome_ids': []})
+    return {'intro': 'Продолжаю план.', 'headline': 'Получены результаты', 'plans': [],
+            'outcomes': [], 'rows': [], 'extras': [], 'removed': [], 'waiting': [],
+            'waiting_count': 0, 'questions': [], 'quiet': False,
+            'activity_assessments': decisions, 'daily_results': results}
+
+
+def test_full_inventory_is_not_a_plan_catalogue_status_date_or_first_n_filter(runtime):
+    for i in range(1, 21):
+        task(runtime, i)
+    # A report copied later still needs semantic assessment, not exclusion.
+    task(runtime, 99, NOW + timedelta(hours=1))
+    old = task(runtime, 100, NOW - timedelta(days=2))
+    (old / 'test-runtime').mkdir()
+    (old / 'test-runtime' / 'findings.md').write_bytes(b'\xff')
+    inventory = activity.collect(NOW, 'UTC')
+    assert inventory['catalogue_count'] == 22
+    assert {row['id'] for row in inventory['candidates']} == {str(i) for i in range(1, 21)} | {'99'}
+    assert inventory['window'] == {'start': (NOW-timedelta(days=1)).isoformat(),
+                                    'end': NOW.isoformat(), 'timezone': 'UTC', 'interval': '(start,end]'}
+    assert inventory['directions']['alpha']['projects'] == ['alpha']
+    assert not daily.mechanically_empty({'plan':'', 'snapshots':{}, 'threads':{}, 'daily_activity':inventory})
+
+
+def test_product_receipt_includes_old_task_and_validates_actual_proof(runtime):
+    directory = task(runtime, 1, NOW-timedelta(days=10))
+    proof = directory / 'installed.json'
+    proof.write_text('{"result":"installed and checked"}')
+    receipt = {'outcome': {'checked_at': NOW.isoformat(), 'source': str(proof),
+                           'sha256': activity.source(proof)['sha256']}}
+    checkpoint = runtime[0] / 'state' / 'alpha.json'
+    checkpoint.write_text(json.dumps({'task_news': {'tasks': {'1': {'last_outcome': receipt}}}}))
+    value = activity.collect(NOW, 'UTC')
+    units = activity.assessment_units(value)
+    checked = next(unit for unit in units.values() if unit.get('primary_source') == str(proof))
+    assert checked['required_sources'] == [str(proof)]
+    assert checked['checks'] == [{'at': NOW.isoformat(), 'checkpoint': str(checkpoint), 'direction': 'alpha'}]
+    complete = document(value)
+    activity.validate(complete, value)
+    root_only = copy.deepcopy(complete)
+    root_only['activity_assessments'] = [row for row in complete['activity_assessments'] if row['id'] == '1']
+    root_only['daily_results'] = [row for row in complete['daily_results'] if row['result_ids'] == ['1/1']]
+    with pytest.raises(ValueError, match='Каждый кандидат'):
+        activity.validate(root_only, value)
+    unread = copy.deepcopy(complete)
+    next(row for row in unread['activity_assessments'] if row['id'] == checked['id'])['evidence'] = [
+        {'source': str(directory/'findings.md'), 'quote': 'findings.md'}]
+    with pytest.raises(ValueError, match='первичных оснований'):
+        activity.validate(unread, value)
+    proof.write_text('different bytes')
+    with pytest.raises(ValueError, match='квитанции изменился'):
+        activity.collect(NOW, 'UTC')
+
+
+def test_event_only_candidate_uses_all_public_pages_and_never_acknowledges_them(runtime, monkeypatch):
+    directory = task(runtime, 1, NOW-timedelta(days=10))
+    (directory / 'reviews').mkdir()
+    (directory / 'reviews' / 'rounds.jsonl').write_text('{}\n')
+    pages = [{'events': [{'fact': {'recorded_at': NOW.isoformat()}, 'id': str(i)}],
+              'cursors': {'page': i}, 'more': i == 1} for i in (1, 2)]
+    reader = mock.Mock(side_effect=pages)
+    monkeypatch.setattr(task_news, 'engine_facts', reader)
+    value = activity.collect(NOW, 'UTC')
+    assert len(value['candidates'][0]['events']) == 2
+    assert reader.call_args_list[1].args[1] == {'page': 1}
+    assert (directory / 'reviews' / 'rounds.jsonl').read_text() == '{}\n'
+
+
+def test_unreadable_source_partial_event_page_and_size_refuse_without_truncation(runtime, monkeypatch):
+    directory = task(runtime, 1)
+    (directory / 'findings.md').write_bytes(b'\xff')
+    with pytest.raises(startup_context.InputLimitError, match='findings.md'):
+        activity.collect(NOW, 'UTC')
+    (directory / 'findings.md').write_text('complete original')
+    monkeypatch.setattr(task_news, 'engine_facts', lambda *args: {'events': [], 'cursors': {}, 'more': True})
+    with pytest.raises(ValueError, match='Неполная страница'):
+        activity.collect(NOW, 'UTC')
+    monkeypatch.setattr(task_news, 'engine_facts', facts)
+    monkeypatch.setattr(activity, 'MAX_SOURCE_BYTES', 2)
+    with pytest.raises(startup_context.InputLimitError):
+        activity.collect(NOW, 'UTC')
+    assert (directory / 'findings.md').read_text() == 'complete original'
+
+
+@pytest.mark.parametrize('bad', ['missing', 'duplicate', 'foreign', 'invisible', 'twice', 'wrong_direction',
+                                  'quiet', 'insufficient', 'no_quote', 'invented_quote'])
+def test_closed_coverage_refuses_false_success(runtime, bad):
+    task(runtime, 1)
+    inventory = activity.collect(NOW, 'UTC')
+    value = document(inventory)
+    if bad == 'missing': value['activity_assessments'] = []
+    if bad == 'duplicate': value['activity_assessments'] *= 2
+    if bad == 'foreign': value['activity_assessments'][0]['id'] = '999'
+    if bad == 'invisible': value['daily_results'] = []
+    if bad == 'twice': value['daily_results'] *= 2
+    if bad == 'wrong_direction': value['daily_results'][0]['direction'] = 'excluded'
+    if bad == 'quiet': value['quiet'] = True
+    if bad == 'insufficient': value['activity_assessments'][0]['disposition'] = 'insufficient'
+    if bad == 'no_quote': value['activity_assessments'][0]['evidence'] = []
+    if bad == 'invented_quote': value['activity_assessments'][0]['evidence'][0]['quote'] = 'never in source'
+    with pytest.raises((ValueError, KeyError)):
+        daily.validate_composition(value, [], inventory)
+
+
+@pytest.mark.parametrize('offset,accepted', [(0,True), (-86400,False), (-86399,True), (1,False)])
+def test_actual_action_dates_obey_one_absolute_window(runtime, offset, accepted):
+    task(runtime, 1)
+    inventory = activity.collect(NOW, 'UTC')
+    value = document(inventory)
+    value['activity_assessments'][0]['results'][0]['at'] = (NOW+timedelta(seconds=offset)).astimezone(timezone(timedelta(hours=3))).isoformat()
+    if accepted:
+        activity.validate(value, inventory)
+    else:
+        with pytest.raises(ValueError, match='вне общего окна'):
+            activity.validate(value, inventory)
+
+
+def test_changed_sources_and_unread_results_cannot_pass(runtime):
+    directory = task(runtime, 1)
+    inventory = activity.collect(NOW, 'UTC')
+    value = document(inventory)
+    value['activity_assessments'][0]['evidence'] = value['activity_assessments'][0]['evidence'][:1]
+    with pytest.raises(ValueError, match='findings/verification'):
+        activity.validate(value, inventory)
+    value = document(inventory)
+    (directory / 'findings.md').write_text('new source')
+    with pytest.raises(ValueError):
+        activity.validate(value, inventory)
+
+
+def test_same_work_multiple_traces_requires_one_confirmed_owner(runtime):
+    task(runtime, 1); task(runtime, 2)
+    inventory = activity.collect(NOW, 'UTC'); value = document(inventory)
+    value['activity_assessments'][1].update(disposition='duplicate', duplicate_of='1')
+    value['activity_assessments'][1]['results'] = []
+    value['daily_results'].pop()
+    activity.validate(value, inventory)
+    value['activity_assessments'][1]['duplicate_of'] = '2'
+    with pytest.raises(ValueError, match='Повтор требует'):
+        activity.validate(value, inventory)
+
+
+def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runtime, monkeypatch):
+    for i in range(1,21): task(runtime, i)
+    inventory = activity.collect(NOW, 'UTC'); value = document(inventory)
+    previous = [{'id':f'prior-{i}', 'product':'Проверка', 'action':f'Бывший шаг {i}',
+                 'result':'Ответ', 'deadline':'Вчера'} for i in range(5)]
+    editions = [{'event_id':'daily:2026-12-14', 'plans':previous}]
+    value['outcomes'] = [{'id':p['id'], 'status':'получилось', 'detail':'Проверка завершена.'} for p in previous]
+    for i in range(5): value['daily_results'][i]['outcome_ids'] = [previous[i]['id']]
+    value['plans'] = [{'product':'Следующая проверка', 'action':'Проверить иной вариант', 'result':'Сравнение', 'deadline':'Завтра'}]
+    value['rows'] = [{'work':'Продолжение', 'outcome_ids':[], 'plan_indexes':[0]}]
+    ledger_path = runtime[0] / 'outbound.json'
+    monkeypatch.setattr(outbound, 'LEDGER', ledger_path)
+    with outbound.Ledger() as ledger:
+        outbound.remember_delivery(ledger.thread('portfolio'), event_id=editions[0]['event_id'],
+                                   subject='Previous', body='Previous edition', kind='daily',
+                                   now=NOW-timedelta(days=1), message_id='prior-gmail',
+                                   daily_edition={'plans':previous})
+    monkeypatch.setattr(thread_tick, 'MAIL_TO', 'user@example.test')
+    monkeypatch.setattr(thread_tick, 'MAIL_SCRIPT', Path(__file__))
+    monkeypatch.setattr(thread_tick, 'MAIL_PYTHON', Path(__file__))
+    monkeypatch.setattr(daily, 'previous_editions', lambda *args: copy.deepcopy(editions))
+    packet = {'plan':'Текущий план', 'snapshots':{}, 'threads':{}, 'daily_activity':inventory}
+    monkeypatch.setattr(daily, 'source_packet', lambda *args: copy.deepcopy(packet))
+    provider = mock.Mock(return_value=subprocess.CompletedProcess([],0,json.dumps(value),''))
+    monkeypatch.setattr(daily.subprocess, 'run', provider)
+    sender = mock.Mock(return_value='gmail-controlled')
+    monkeypatch.setattr(thread_tick, 'send_mail', sender)
+    assert daily.maybe_send(NOW)['action'] == 'send'
+    provider.assert_called_once()
+    assert daily.maybe_send(NOW)['action'] == 'skip'
+    sender.assert_called_once()
+    msg = BytesParser(policy=policy.default).parsebytes(sender.call_args.kwargs['raw_message'])
+    for kind in ('plain','html'):
+        body = msg.get_body(preferencelist=(kind,)).get_content()
+        assert 'За сутки:' in body and 'UTC' in body
+        assert 'следующих шагов 1' in body
+        for row in value['daily_results']: assert body.count(row['detail']) == 1
+    with outbound.Ledger() as ledger:
+        actual = ledger.thread('portfolio')['daily_editions'][-1]
+    assert len(actual['composition']['outcomes']) == 5
+    assert actual['previous_event_id'] == editions[0]['event_id']
+    assert len(actual['composition']['daily_results']) == 20
+    assert '<table' in actual['html']
+
+
+def test_no_actual_work_is_assessed_explicitly_and_cannot_be_fabricated_by_freshness(runtime):
+    task(runtime, 1)
+    inventory = activity.collect(NOW, 'UTC')
+    for disposition in ('no_change','outside_scope'):
+        value = document(inventory, disposition)
+        activity.validate(value, inventory)
+        value['daily_results'] = [{'direction':'alpha','task_ids':['1'],'work':'False','detail':'False','outcome_ids':[]}]
+        with pytest.raises(ValueError, match='подтверждённ'):
+            activity.validate(value, inventory)
+
+
+def test_strict_catalogue_refuses_errors_but_legacy_observers_retain_their_policy(tmp_path):
+    executable = tmp_path / 'index.py'; executable.touch()
+    with mock.patch.object(observer, 'TASKS_INDEX', executable):
+        for response in (subprocess.CompletedProcess([],1,'','unavailable'),
+                         subprocess.CompletedProcess([],0,'broken',''),
+                         subprocess.CompletedProcess([],0,'{}','')):
+            with mock.patch.object(observer.subprocess,'run',return_value=response):
+                with pytest.raises(ValueError):
+                    observer.query_tasks(['--status','all'],limit=None,strict=True)
+                assert observer.query_tasks(['--status','all'],limit=None) == []
+
+
+def test_packet_and_complete_prompt_caps_count_actual_characters_without_slicing():
+    for bound in (480000,600000):
+        text = 'я' * bound
+        assert startup_context.require_size(text,bound,'check') == text
+        with pytest.raises(startup_context.InputLimitError):
+            startup_context.require_size(text+'я',bound,'check')
+
+
+def test_addressed_primary_proof_is_digest_bound_and_confined_before_read(runtime):
+    directory = task(runtime, 1)
+    inventory = activity.collect(NOW, 'UTC'); value = document(inventory)
+    proof = directory/'evidence'/'measurement.json'
+    proof.parent.mkdir(); proof.write_text('{"count":42,"at":"2026-12-15T07:00:00+00:00"}')
+    citation = {'source':str(proof), 'quote':'"count":42', 'sha256':activity.source(proof)['sha256']}
+    value['activity_assessments'][0]['evidence'].append(citation)
+    activity.validate(value, inventory)
+    citation['sha256'] = 'wrong'
+    with pytest.raises(ValueError): activity.validate(value, inventory)
+    citation.update(source=str(runtime[0]/'outside.json'),quote='x')
+    with mock.patch.object(activity, 'source', wraps=activity.source) as read:
+        with pytest.raises((OSError,ValueError)): activity.validate(value, inventory)
+        assert all(str(call.args[0]) != citation['source'] for call in read.call_args_list)
+
+
+def test_prior_result_without_future_action_leaves_current_work_table():
+    value = {'plans':[], 'outcomes':[{'id':'prior','status':'получилось','detail':'Итог закрыт'}],
+             'rows':[{'work':'Законченная проверка','outcome_ids':['prior'],'plan_indexes':[]}],
+             'intro':'', 'headline':'Итог', 'quiet':False,'waiting_count':0,
+             'extras':[], 'questions':[], 'removed':[], 'waiting':[]}
+    for body in (daily.render_plain(value), daily.render_html(value)):
+        assert 'Итоги прежнего плана' in body
+        assert body.count('Итог закрыт') == 1
+        assert 'В работе' not in body and '<table' not in body
+
+
+def test_manual_product_check_without_run_receipt_or_root_touch_is_candidate(runtime):
+    directory = task(runtime, 1, NOW-timedelta(days=20))
+    nested = directory/'product-owner'/'installed'
+    nested.mkdir(parents=True)
+    proof=nested/'acceptance.json';proof.write_text('{"at":"2026-12-15T07:00:00+00:00","result":"checked"}')
+    # An in-place write leaves an existing directory's mtime unchanged.
+    stale = (NOW-timedelta(days=20)).timestamp()
+    os.utime(nested, (stale, stale))
+    os.utime(nested.parent, (stale, stale))
+    value = activity.collect(NOW,'UTC')
+    assert [row['id'] for row in value['candidates']] == ['1']
+    [group] = value['candidates'][0]['product_records']
+    assert group == {'directory': str(nested), 'files': [proof.name]}
+    assert activity.read_source(Path(group['directory']) / group['files'][0]) == proof.read_bytes()
+    # A touch still asks the composer for a decision; freshness proves no work.
+    proof.write_text('{}')
+    inventory = activity.collect(NOW, 'UTC')
+    value = document(inventory, 'no_change')
+    value['quiet'] = True
+    activity.validate(value, inventory)
+    assert not value['daily_results']
+
+
+def test_goal_and_receipt_share_one_primary_assessment_with_all_checkpoints(runtime):
+    directory = task(runtime, 1, NOW-timedelta(days=20))
+    proof = directory/'checked.json'; proof.write_text('{"result":"checked"}')
+    goal_root = product_goal.root(); goal_root.mkdir()
+    (goal_root/'01.json').write_text(json.dumps({'id':'01','thread':'alpha','main_task':1,
+        'waiting':{'at':NOW.isoformat(),'src':str(proof)}}))
+    receipt = {'outcome':{'checked_at':NOW.isoformat(),'source':str(proof),
+        'sha256':activity.source(proof)['sha256']}}
+    (runtime[0]/'state'/'alpha.json').write_text(json.dumps({'task_news':{'tasks':{'1':{
+        'last_outcome':receipt,'handled_pending':{'event':receipt}}}}}))
+    inventory = activity.collect(NOW, 'UTC')
+    units = [u for u in activity.assessment_units(inventory).values() if u.get('primary_source') == str(proof)]
+    assert len(units) == 1 and len(units[0]['checks']) == 1
+    assert len(units[0]['sources']) == 2  # goal context and its primary proof
+    activity.validate(document(inventory), inventory)
+
+
+def test_receipt_goal_race_keeps_both_digests_so_compaction_refuses(runtime, monkeypatch):
+    directory = task(runtime, 1)
+    proof = directory/'checked.json'; proof.write_text('{"result":"checked"}')
+    receipt = {'outcome':{'checked_at':NOW.isoformat(),'source':str(proof),
+        'sha256':activity.source(proof)['sha256']}}
+    (runtime[0]/'state'/'alpha.json').write_text(json.dumps({'task_news':{'tasks':{'1':{
+        'last_outcome':receipt}}}}))
+    def raced(*args):
+        proof.write_text('{"result":"changed during collection"}')
+        return {'1':[{'id':'1:goal','primary_source':str(proof),'sources':[activity.source(proof)]}]}
+    monkeypatch.setattr(activity, 'goal_observations', raced)
+    with pytest.raises(ValueError, match='изменился во время сбора'):
+        activity.collect(NOW, 'UTC')
+
+
+def test_current_closed_and_addressed_history_sources_survive_stale_roots(runtime, monkeypatch):
+    directory = task(runtime, 1, NOW-timedelta(days=20))
+    goal_root = product_goal.root(); goal_root.mkdir()
+    proof_dir = directory/'evidence'/'deeper'/'observed'
+    proof_dir.mkdir(parents=True)
+    original = {'id':'01','thread':'alpha','main_task':1,'correctives':[],
+                'waiting':{'at':NOW.isoformat(),'src':str(proof_dir/'first.json')}}
+    (proof_dir/'first.json').write_text('{"result":"measurement"}')
+    history = goal_root/'history'/'01';history.mkdir(parents=True)
+    (history/'01-original.json').write_text(json.dumps(original))
+    (goal_root/product_goal.JOURNAL).write_text(json.dumps({
+        'at':NOW.isoformat(),'goal':'01','event':'wait','src':str(proof_dir/'first.json')})+'\n')
+    # A settled repair's proof uses the goal owner's exact immutable address.
+    task(runtime, 2, NOW-timedelta(days=20))
+    (history/'corrective-2-1.json').write_text(json.dumps({'task':2,'accepted':{
+        'at':NOW.isoformat(),'src':str(proof_dir/'first.json')}}))
+    current = {**original, 'state':'closed', 'waiting':None,
+               'closed':{'at':NOW.isoformat(),'src':str(proof_dir/'installed.json')},
+               'settled_correctives':{'accepted':[2]}}
+    (proof_dir/'installed.json').write_text('{"result":"installation"}')
+    (goal_root/'01.json').write_text(json.dumps(current))
+    # Old recursive archive access must be unnecessary, even with bad bytes.
+    (history/'archive').mkdir(); (history/'archive'/'bad.json').write_bytes(b'\xff')
+    monkeypatch.setattr(Path,'rglob',lambda *args: pytest.fail('Recursive archive walk'))
+    inventory = activity.collect(NOW,'UTC')
+    assert {row['id'] for row in inventory['candidates']} == {'1','2'}
+    units = activity.assessment_units(inventory)
+    assert {str(proof_dir/name) for name in ['first.json','installed.json']} <= {
+        ref['source'] for unit in units.values() for ref in unit['sources']}
+    value = document(inventory);activity.validate(value,inventory)
+    # Root result alone formerly passed and now leaves primary units unassessed.
+    value['activity_assessments'] = [row for row in value['activity_assessments'] if row['id'] in {'1','2'}]
+    with pytest.raises(ValueError,match='Каждый кандидат'):
+        activity.validate(value,inventory)
+
+
+def test_two_different_results_of_one_source_each_require_visible_coverage(runtime):
+    task(runtime,1)
+    inventory = activity.collect(NOW,'UTC');value = document(inventory)
+    second = copy.deepcopy(value['activity_assessments'][0]['results'][0])
+    second['id'] = '1/2'; second['at'] = (NOW-timedelta(hours=1)).isoformat()
+    value['activity_assessments'][0]['results'].append(second)
+    with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
+        activity.validate(value,inventory)
+    extra = {**value['daily_results'][0], 'result_ids':['1/2'], 'detail':'Другой отдельный вывод.'}
+    value['daily_results'].append(extra)
+    activity.validate(value,inventory)
+    value['daily_results'][1]['result_ids'] = ['1/1']
+    with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
+        activity.validate(value,inventory)
+
+
+def test_goal_source_bytes_and_missing_goal_refuse_instead_of_quiet(runtime):
+    task(runtime,1,NOW-timedelta(days=20))
+    goal_root=product_goal.root();goal_root.mkdir()
+    path=goal_root/'01.json';path.write_bytes(b'\xff')
+    with pytest.raises(ValueError):
+        activity.collect(NOW,'UTC')
+    path.write_text(json.dumps({'id':'01','thread':'alpha','main_task':1,'closed':None}))
+    inventory=activity.collect(NOW,'UTC');value=document(inventory)
+    path.write_text(path.read_text()+' ')
+    with pytest.raises(ValueError,match='изменился'):
+        activity.validate(value,inventory)
+
+
+def test_fresh_goal_source_probe_failure_refuses_without_a_quiet_inventory(runtime, monkeypatch):
+    directory=task(runtime,1,NOW-timedelta(days=20))
+    goal_root=product_goal.root();goal_root.mkdir()
+    proof=directory/'evidence.json';proof.write_text('{}')
+    (goal_root/'01.json').write_text(json.dumps({'id':'01','thread':'alpha','main_task':1,
+                                               'waiting':{'src':str(proof)}}))
+    is_file=Path.is_file
+    def failed(path):
+        if path==proof:raise PermissionError('source unavailable')
+        return is_file(path)
+    monkeypatch.setattr(Path,'is_file',failed)
+    with pytest.raises(startup_context.InputLimitError,match='Не прочитан источник свежей цели'):
+        activity.collect(NOW,'UTC')
+
+
+def test_edition_projection_keeps_full_bodies_promises_and_receipts_without_mutating_storage():
+    edition={'event_id':'old','at':NOW.isoformat(),'message_id':'receipt',
+             'plans':[{'id':'promise'}], 'body':'Full plain','html':'Full HTML',
+             'composition':{'plans':[{'id':'promise'}],'activity_assessments':[{'evidence':'я'*57000}],
+                            'daily_results':[{'detail':'Distinct conclusion'}]}}
+    original=copy.deepcopy(edition)
+    projected=daily.edition_context([edition])[0]
+    assert edition==original
+    assert projected['body']==edition['body'] and projected['html']==edition['html']
+    assert projected['plans']==edition['plans'] and projected['message_id']=='receipt'
+    ref=projected['composition_source']
+    assert ref['source'].endswith('/0/composition')
+    assert 'composition' not in projected
+    assert ref['projection_sha256']==startup_context.reference(edition['composition'],'')['projection_sha256']
+    assert ref['read_before_decision'] is False
+
+
+def test_goal_journal_reads_recent_suffix_with_exact_byte_addresses(runtime, monkeypatch):
+    root=product_goal.root(); root.mkdir()
+    path=root/product_goal.JOURNAL
+    boundary=json.dumps({'at':(NOW-timedelta(days=2)).isoformat(),'goal':'01'})+'\n'
+    recent=[json.dumps({'at':(NOW-timedelta(hours=i)).isoformat(),'goal':'01','event':'wait',
+                        'src':'Связь по контексту'})+'\n' for i in [3,2,1]]
+    raw=('Old archive without a needed decision\n'*50000+boundary+''.join(recent)).encode()
+    path.write_bytes(raw)
+    opened=Path.open; reads=[]
+    class Observed:
+        def __init__(self, handle): self.handle=handle
+        def __enter__(self): return self
+        def __exit__(self,*args): self.handle.close()
+        def seek(self,*args): return self.handle.seek(*args)
+        def read(self,size=-1):
+            reads.append(size);return self.handle.read(size)
+    def observe(file,*args,**kwargs):
+        handle=opened(file,*args,**kwargs)
+        return Observed(handle) if file==path else handle
+    monkeypatch.setattr(Path,'open',observe)
+    rows=list(activity.goal_journal(NOW-timedelta(days=1)))
+    assert len(rows)==3 and sum(reads)<70000
+    for record,ref in rows:
+        assert activity.read_source(Path(ref['source'])).decode().strip()==json.dumps(record)
+        assert activity.source(Path(ref['source']))==ref
+    monkeypatch.setattr(Path,'open',opened)
+    path.write_bytes(raw[:-2]+b'!\n')
+    with pytest.raises(ValueError):
+        list(activity.goal_journal(NOW-timedelta(days=1)))
+
+
+def deployment(directory):
+    head = 'a' * 40
+    backup = directory / 'product-owner' / ('worker-backup-' + head[:7])
+    backup.mkdir(parents=True)
+    package_dir = backup.parent / ('deployment-' + head[:7])
+    package_dir.mkdir()
+    bundle = package_dir / 'source.bundle'
+    bundle.write_bytes(b'An opaque installation bundle')
+    package = {'head': head, 'bundle': bundle.name,
+               'bundle_sha256': hashlib.sha256(bundle.read_bytes()).hexdigest(),
+               'independent_approval': {'head': head, 'decision': 'approved'}}
+    manifest = package_dir / 'package.json'
+    manifest.write_text(json.dumps(package))
+    return backup, manifest, bundle
+
+
+def test_installation_provenance_precedes_descent_and_names_alone_do_not_exclude(runtime, monkeypatch):
+    directory = task(runtime, 1, NOW-timedelta(days=10))
+    backup, manifest, bundle = deployment(directory)
+    report = backup / 'checked.json'
+    report.write_text('{}')
+    iterdir = Path.iterdir
+    def denied(path):
+        if path == backup:
+            raise PermissionError('unreadable directory')
+        return iterdir(path)
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    activity.collect(NOW, 'UTC')  # exact approved package and bundle establish role
+    saved = manifest.read_bytes()
+    manifest.rename(manifest.with_suffix('.saved'))
+    with pytest.raises(PermissionError):
+        activity.collect(NOW, 'UTC')  # identical backup name, unknown provenance
+    monkeypatch.setattr(Path, 'iterdir', iterdir)
+    inventory = activity.collect(NOW, 'UTC')
+    records = inventory['candidates'][0]['product_records']
+    assert report in {Path(group['directory']) / name for group in records for name in group['files']}
+    manifest.write_bytes(saved)
+    bundle.write_bytes(b'Changed bundle')
+    with pytest.raises(ValueError, match='Изменён установочный пакет'):
+        activity.collect(NOW, 'UTC')
+
+
+@pytest.mark.parametrize('kind', ['working', 'unknown', 'direct_goal', 'receipt'])
+def test_working_unknown_and_direct_sources_still_refuse(runtime, monkeypatch, kind):
+    directory = task(runtime, 1)
+    backup, _, _ = deployment(directory)
+    if kind in {'working', 'unknown'}:
+        denied_dir = directory/'product-owner'/('checked' if kind == 'working' else 'worker-backup-bbbbbbb')
+        denied_dir.mkdir()
+        iterdir = Path.iterdir
+        def denied(path):
+            if path == denied_dir: raise PermissionError('working source inaccessible')
+            return iterdir(path)
+        monkeypatch.setattr(Path, 'iterdir', denied)
+        with pytest.raises(PermissionError): activity.collect(NOW, 'UTC')
+        return
+    proof = backup/'checked.json'
+    proof.write_text('{}')
+    if kind == 'direct_goal':
+        goals = product_goal.root(); goals.mkdir()
+        (goals/'01.json').write_text(json.dumps({'id':'01', 'thread':'alpha', 'main_task':1,
+                                                'check': {'src': str(proof)}}))
+        is_file = Path.is_file
+        def denied_file(path):
+            if path == proof: raise PermissionError('primary source inaccessible')
+            return is_file(path)
+        monkeypatch.setattr(Path, 'is_file', denied_file)
+    else:
+        state = {'task_news': {'tasks': {'1': {'last_outcome': {'outcome': {
+            'checked_at': NOW.isoformat(), 'source': str(proof), 'sha256':activity.source(proof)['sha256']}}}}}}
+        (thread_tick.STATE_DIR/'alpha.json').write_text(json.dumps(state))
+        opened = Path.open
+        def denied_open(path, *args, **kwargs):
+            if path == proof: raise PermissionError('primary source inaccessible')
+            return opened(path, *args, **kwargs)
+        monkeypatch.setattr(Path, 'open', denied_open)
+    with pytest.raises(startup_context.InputLimitError): activity.collect(NOW, 'UTC')
+
+
+def test_verified_positions_preserve_unordered_events_overlap_and_source_replacement(runtime, monkeypatch):
+    import task_engine
+    directory = task(runtime, 1)
+    (directory/'.runner').mkdir()
+    path = directory/'.runner/terminal-runs.jsonl'
+    def event(key, stamp): return {'event_id':key, 'recorded_at':stamp.isoformat()}
+    old = [event('old-'+str(i), NOW-timedelta(days=100)) for i in range(960)]
+    recent = [event('left', NOW-timedelta(days=1)), event('inside', NOW-timedelta(hours=2)),
+              event('right', NOW), event('future', NOW+timedelta(seconds=1)),
+              {'event_id':'late', 'started_at':(NOW-timedelta(days=30)).isoformat(),
+               'finished_at':NOW.isoformat()}]
+    path.write_text(''.join(json.dumps(row)+'\n' for row in old+recent))
+    calls = []
+    def public(*args, **kwargs):
+        calls.append(args[1]); return task_engine.facts(*args, **kwargs)
+    monkeypatch.setattr(task_news, 'engine_facts', public)
+    def ids(moment):
+        calls.clear()
+        inventory = activity.collect(moment, 'UTC')
+        return {e['id'] for e in inventory['candidates'][0]['events']}, len(calls)
+    assert ids(NOW) == ({'inside','right','late'}, 31)
+    assert ids(NOW) == ({'inside','right','late'}, 1)
+    # The same late finish is relevant despite an old start and unordered records.
+    assert ids(NOW+timedelta(seconds=1)) == ({'inside','right','future','late'}, 1)
+    assert ids(NOW+timedelta(days=1)) == ({'future'}, 1)  # adjacent open-left boundary
+    assert ids(NOW-timedelta(hours=1)) == ({'left','inside'}, 31)  # earlier window rebuilds
+    path.write_text(json.dumps(event('replacement', NOW))+'\n')
+    assert ids(NOW) == ({'replacement'}, 1)  # public owner reconciles changed source
+
+
+def test_refusal_never_commits_partial_positions_and_retry_rechecks(runtime, monkeypatch):
+    import task_engine
+    directory = task(runtime, 1)
+    (directory/'.runner').mkdir()
+    path = directory/'.runner/terminal-runs.jsonl'
+    monkeypatch.setattr(task_news, 'engine_facts', task_engine.facts)
+    path.write_text(json.dumps({'event_id':'first', 'recorded_at':NOW.isoformat()})+'\n')
+    activity.collect(NOW, 'UTC')
+    checkpoint = thread_tick.STATE_DIR.parent/'daily-activity.json'
+    original = checkpoint.read_bytes()
+    # A genuine >32-page daily suffix must refuse, preserving the verified state.
+    raw = ''.join(json.dumps({'event_id':str(i), 'recorded_at':NOW.isoformat()})+'\n' for i in range(1025))
+    path.write_text(raw)
+    with pytest.raises(startup_context.InputLimitError): activity.collect(NOW, 'UTC')
+    assert checkpoint.read_bytes() == original
+    path.write_text('{broken}\n')
+    with pytest.raises(ValueError): activity.collect(NOW, 'UTC')
+    assert checkpoint.read_bytes() == original
+    path.write_text(json.dumps({'event_id':'retry', 'recorded_at':NOW.isoformat()})+'\n')
+    assert activity.collect(NOW, 'UTC')['candidates'][0]['events'][0]['id'] == 'retry'
+    damaged = json.loads(checkpoint.read_text()); damaged['payload']['positions'] = {}
+    checkpoint.write_text(json.dumps(damaged))
+    with pytest.raises(ValueError, match='Повреждена позиция'): activity.collect(NOW, 'UTC')
