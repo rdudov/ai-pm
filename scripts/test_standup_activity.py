@@ -75,8 +75,9 @@ def document(inventory, disposition='result'):
                               if disposition == 'result' else [])})
         if disposition == 'result':
             results.append({'direction': 'alpha', 'task_ids': [candidate['task_id']],
-                            'result_ids':[candidate['id']+'/1'],
-                            'work': 'Измерение', 'detail': f'Получен результат варианта {candidate["id"]}.',
+                            'work': 'Измерение',
+                            'conclusions': [{'result_id': candidate['id'] + '/1',
+                                             'text': f'Получен результат варианта {candidate["id"]}.'}],
                             'outcome_ids': []})
     return {'intro': 'Продолжаю план.', 'headline': 'Получены результаты', 'plans': [],
             'outcomes': [], 'rows': [], 'extras': [], 'removed': [], 'waiting': [],
@@ -118,7 +119,7 @@ def test_product_receipt_includes_old_task_and_validates_actual_proof(runtime):
     activity.validate(complete, value)
     root_only = copy.deepcopy(complete)
     root_only['activity_assessments'] = [row for row in complete['activity_assessments'] if row['id'] == '1']
-    root_only['daily_results'] = [row for row in complete['daily_results'] if row['result_ids'] == ['1/1']]
+    root_only['daily_results'] = complete['daily_results'][:1]
     with pytest.raises(ValueError, match='Каждый кандидат'):
         activity.validate(root_only, value)
     unread = copy.deepcopy(complete)
@@ -386,7 +387,7 @@ def test_same_work_multiple_traces_requires_one_confirmed_owner(runtime):
 
 
 def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runtime, monkeypatch):
-    for i in range(1,21): task(runtime, i)
+    tasks = [task(runtime, i) for i in range(1, 21)]
     inventory = activity.collect(NOW, 'UTC'); value = document(inventory)
     previous = [{'id':f'prior-{i}', 'product':'Проверка', 'action':f'Бывший шаг {i}',
                  'result':'Ответ', 'deadline':'Вчера'} for i in range(5)]
@@ -407,13 +408,25 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     monkeypatch.setattr(thread_tick, 'MAIL_PYTHON', Path(__file__))
     monkeypatch.setattr(daily, 'previous_editions', lambda *args: copy.deepcopy(editions))
     packet = {'plan':'Текущий план', 'snapshots':{}, 'threads':{}, 'daily_activity':inventory}
-    monkeypatch.setattr(daily, 'source_packet', lambda *args: copy.deepcopy(packet))
-    provider = mock.Mock(return_value=subprocess.CompletedProcess([],0,json.dumps(value),''))
+    snapshots = []
+
+    def collect_packet(moment, *, snapshot):
+        snapshots.append(snapshot)
+        return {**packet, 'daily_activity': activity.collect(moment, 'UTC', snapshot=snapshot)}
+
+    def compose_after_replacement(*args, input, **kwargs):
+        assert f'--snapshot "{snapshots[0]}" --source' in input
+        (tasks[0] / 'findings.md').write_text('Сокращённая новая редакция.')
+        return subprocess.CompletedProcess([], 0, json.dumps(value), '')
+
+    monkeypatch.setattr(daily, 'source_packet', collect_packet)
+    provider = mock.Mock(side_effect=compose_after_replacement)
     monkeypatch.setattr(daily.subprocess, 'run', provider)
     sender = mock.Mock(return_value='gmail-controlled')
     monkeypatch.setattr(thread_tick, 'send_mail', sender)
     assert daily.maybe_send(NOW)['action'] == 'send'
     provider.assert_called_once()
+    assert len(snapshots) == 1 and not snapshots[0].exists()
     assert daily.maybe_send(NOW)['action'] == 'skip'
     sender.assert_called_once()
     msg = BytesParser(policy=policy.default).parsebytes(sender.call_args.kwargs['raw_message'])
@@ -422,7 +435,8 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
         assert 'За сутки:' in body and 'UTC' in body
         assert 'следующих шагов 1' in body
         assert 'новое' not in body
-        for row in value['daily_results']: assert body.count(row['detail']) == 1
+        for row in value['daily_results']:
+            assert body.count(row['conclusions'][0]['text']) == 1
     with outbound.Ledger() as ledger:
         actual = ledger.thread('portfolio')['daily_editions'][-1]
     assert len(actual['composition']['outcomes']) == 5
@@ -437,7 +451,8 @@ def test_no_actual_work_is_assessed_explicitly_and_cannot_be_fabricated_by_fresh
     for disposition in ('no_change','outside_scope'):
         value = document(inventory, disposition)
         activity.validate(value, inventory)
-        value['daily_results'] = [{'direction':'alpha','task_ids':['1'],'work':'False','detail':'False','outcome_ids':[]}]
+        value['daily_results'] = [{'direction': 'alpha', 'task_ids': ['1'], 'work': 'False',
+                                   'conclusions': [{'result_id': '1/1', 'text': 'False'}], 'outcome_ids': []}]
         with pytest.raises(ValueError, match='подтверждённ'):
             activity.validate(value, inventory)
 
@@ -536,7 +551,7 @@ def test_receipt_goal_race_keeps_both_digests_so_compaction_refuses(runtime, mon
         'sha256':activity.source(proof)['sha256']}}
     (runtime[0]/'state'/'alpha.json').write_text(json.dumps({'task_news':{'tasks':{'1':{
         'last_outcome':receipt}}}}))
-    def raced(*args):
+    def raced(*args, snapshot=None):
         proof.write_text('{"result":"changed during collection"}')
         return {'1':[{'id':'1:goal','primary_source':str(proof),'sources':[activity.source(proof)]}]}
     monkeypatch.setattr(activity, 'goal_observations', raced)
@@ -588,12 +603,43 @@ def test_two_different_results_of_one_source_each_require_visible_coverage(runti
     value['activity_assessments'][0]['results'].append(second)
     with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
         activity.validate(value,inventory)
-    extra = {**value['daily_results'][0], 'result_ids':['1/2'], 'detail':'Другой отдельный вывод.'}
-    value['daily_results'].append(extra)
+    conclusions = value['daily_results'][0]['conclusions']
+    conclusions.append({'result_id': '1/2', 'text': 'Другой отдельный вывод.'})
     activity.validate(value,inventory)
-    value['daily_results'][1]['result_ids'] = ['1/1']
+    del conclusions[1]['text']
+    with pytest.raises(ValueError, match='собственный видимый текст'):
+        activity.validate(value, inventory)
+    conclusions[1] = {**conclusions[0], 'text': 'Другой отдельный вывод.'}
     with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
         activity.validate(value,inventory)
+
+
+def test_snapshot_survives_replacement_and_refuses_missing_or_altered_bytes(runtime):
+    directory = task(runtime, 1)
+    snapshot = runtime[0] / 'snapshot'
+    snapshot.mkdir()
+    inventory = activity.collect(NOW, 'UTC', snapshot=snapshot)
+    value = document(inventory)
+    proof = directory / 'findings.md'
+    ref = next(x for x in activity.assessment_units(inventory)['1']['sources'] if x['source'] == str(proof))
+    original = proof.read_bytes()
+    replacement = directory / 'replacement.md'
+    replacement.write_text('Доработанный отчёт.')
+    replacement.replace(proof)
+    activity.validate(value, inventory, snapshot=snapshot)
+    with pytest.raises(activity.SourceUnavailable):
+        activity.validate(value, inventory)
+
+    address = activity.snapshot_address(snapshot, proof, ref['bytes'], ref['sha256'])
+    with pytest.raises(startup_context.InputLimitError):
+        activity.read_inventory_source(replacement, ref['bytes'], ref['sha256'], snapshot=snapshot)
+    for bad_bytes in (original[:-1], b'!' + original[1:]):
+        address.write_bytes(bad_bytes)
+        with pytest.raises(activity.SourceUnavailable):
+            activity.validate(value, inventory, snapshot=snapshot)
+    address.unlink()
+    with pytest.raises(activity.SourceUnavailable):
+        activity.validate(value, inventory, snapshot=snapshot)
 
 
 def test_goal_source_bytes_and_missing_goal_refuse_instead_of_quiet(runtime):

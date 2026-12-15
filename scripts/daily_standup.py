@@ -35,7 +35,7 @@ FAILURE_RETRY_SECONDS = 3600
 EMPTY_NEGATIVES = ("не сделано", "не проверено", "ещё не", "еще не", "пока не")
 
 
-def source_packet(moment: datetime) -> dict:
+def source_packet(moment: datetime, *, snapshot: Path | None = None) -> dict:
     value = startup_context.packet()
     with outbound.Ledger() as ledger:
         recent = [letter for entry in ledger.data.get("threads", {}).values()
@@ -49,7 +49,7 @@ def source_packet(moment: datetime) -> dict:
               "threads": value.pop("thread_states"), **value,
               "wake_health": wake_health(),
               "regular_jobs": regular_jobs.collect(moment),
-              "daily_activity": standup_activity.collect(moment, str(LOCAL_ZONE)),
+              "daily_activity": standup_activity.collect(moment, str(LOCAL_ZONE), snapshot=snapshot),
               "recent_letters": startup_context.fit(
                   recent, startup_context.reference(recent, str(outbound.LEDGER)),
                   20_000, "daily recent letters")}
@@ -149,7 +149,8 @@ def validate_plans(plans) -> None:
         raise ValueError("Каждый шаг требует действие, результат и срок")
 
 
-def validate_composition(data: dict, editions: list[dict], activity: dict | None = None) -> None:
+def validate_composition(data: dict, editions: list[dict], activity: dict | None = None,
+                         *, snapshot: Path | None = None) -> None:
     validate_plans(data["plans"])
     previous = editions[-1].get("plans", []) if editions else []
     ids = [row["id"] for row in previous]
@@ -172,7 +173,7 @@ def validate_composition(data: dict, editions: list[dict], activity: dict | None
             raise ValueError("Повтор плана требует другого подхода или вопроса владельцу")
     validate_compact(data)
     if activity is not None:
-        standup_activity.validate(data, activity)
+        standup_activity.validate(data, activity, snapshot=snapshot)
     # Source quotations and assessment reasons are internal evidence, not prose
     # to be rewritten by the human-language guard.
     text = json.dumps({k: v for k, v in data.items() if k != "activity_assessments"}, ensure_ascii=False).casefold()
@@ -180,7 +181,8 @@ def validate_composition(data: dict, editions: list[dict], activity: dict | None
         raise ValueError("Препятствие нужно превратить в действие или вопрос")
 
 
-def prompt(packet: dict, local_date: str) -> str:
+def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> str:
+    snapshot_option = f" --snapshot {json.dumps(str(snapshot), ensure_ascii=False)}" if snapshot is not None else ""
     return f"""Составь короткую оперативку на {local_date}. Верни только JSON:
 {{"intro":"коротко о предшественнике", "headline":"главное событие для темы",
 "outcomes":[{{"id":"прежний id","status":"получилось|частично|перенесено|снято",
@@ -194,9 +196,10 @@ def prompt(packet: dict, local_date: str) -> str:
 "results":[{{"id":"id основания/порядковый номер","at":"ISO8601 с зоной",
 "evidence":[{{"source":"точный адрес","quote":"дословные датировка и результат"}}]}}]}}],
 "daily_results":[{{"direction":"ключ действующего направления из daily_activity.directions",
-"task_ids":["id задач этих результатов"],"result_ids":["id отдельных результатов из assessments.results"],
+"task_ids":["id задач этих результатов"],
 "work":"предмет работы без внутренних номеров",
-"detail":"конкретное изменение или что проверили и чем кончилось; продолжение или препятствие",
+"conclusions":[{{"result_id":"id одного результата из activity_assessments.results",
+"text":"самостоятельный вывод: изменение или что проверили и чем кончилось"}}],
 "outcome_ids":["прежние обещания, чей итог уже показан этим пунктом"]}}],
 "extras":["важная новость"],"removed":[],"waiting":["понятное важное ожидание"],
 "waiting_count":0,"quiet":false,
@@ -221,7 +224,7 @@ observations.id: это независимые первичные основан
 и адрес её checkpoint. Одинаковый первичный адрес цели и квитанции объединён.
 sources кандидатов и observations, а также primary_source — id из общего source_catalog.
 Адрес собирается как directory/name. Для файлов описи открывай только зафиксированные байты:
-python3 scripts/standup_activity.py --source 'точный адрес' BYTES SHA256
+python3 scripts/standup_activity.py{snapshot_option} --source 'точный адрес' BYTES SHA256
 Подставь bytes и sha256 из записи источника. Повторяй --source для небольшой группы.
 Каждая строка ответа — JSON с source и text. Избегай обрезки вывода, при ней читай меньшей группой.
 Цитируй text, не дописанное текущее тело. Сохрани исходный адрес, включая #bytes=смещение,длина.
@@ -254,7 +257,8 @@ daily_activity.window (начало открыто, конец включён; �
 Для доставки Gmail по подтверждённому в отчёте задачи идентификатору открой
 её локальную квитанцию: python3 scripts/standup_activity.py --gmail-receipt TASK PROOF BYTES SHA256 MESSAGE_ID
 (TASK — каталог задачи, PROOF — её первичный отчёт, BYTES и SHA256 — его точные
-прочитанные байты). Приложи к evidence результата цитату этого отчёта с
+прочитанные байты). Для PROOF из описи используй тот же флаг --snapshot,
+если он указан в команде --source. Приложи к evidence результата цитату этого отчёта с
 идентификатором, в gmail_receipt скопируй объект receipt из ответа команды,
 в at — её at. Команда берёт время отправки из исходного заголовка Gmail Date.
 Время проверки относится к отдельному действию. Если команда не подтвердила
@@ -263,14 +267,15 @@ no_change требует подтверждённое
 отсутствие результата; outside_scope — принадлежность исключённой области;
 duplicate — только ещё один след ТОЙ ЖЕ работы со ссылкой duplicate_of на result.
 Если факт не удаётся установить, insufficient: неполноту нельзя выдавать за тишину.
-Каждый results.id покажи ровно один раз в daily_results.result_ids. task_ids —
-точно задачи этих результатов; задача может встречаться в нескольких пунктах,
-если выводы отличаются. Связанные выводы допустимо объединять без их потери.
-Первые N, восемь строк
-плана, старые письма, каталог треда, цели и ссылки плана охват не ограничивают.
-Каждая работа по памяти должна иметь свой понятный вывод. Связанные результаты
-можно объединить, сохранив каждый отдельный вывод. work до90, detail до600 знаков,
-одна строка. Различай опыт, установленное и недоказанное. Номера, пути, имена
+Для каждого results.id запиши ровно одну пару result_id/text в conclusions.
+Каждый text попадёт в письмо дословно. Назови свой конкретный итог и, если это
+важно, что осталось или мешает. Связанные итоги можно собрать под одним work.
+task_ids — точно задачи этих результатов. Повтор того же итога отметь duplicate
+в оценке, без нового результата. Восемь строк плана, старые письма, каталог
+треда, цели и ссылки плана охват не ограничивают. work до90, все text пункта
+вместе с пробелами между ними до600 знаков, каждое поле в одну строку.
+Если выводы не помещаются под одним work, продолжи отдельным пунктом.
+Различай опыт, установленное и недоказанное. Номера, пути, имена
 проверяющих и служебные поля в видимый текст не переносить.
 Один итог не повторяй в Главное, За сутки и таблице: если он закрывает прежнее
 обещание, свяжи его через daily_results.outcome_ids и убери этот id из rows.
@@ -308,7 +313,8 @@ wake_health дверь добавит в ожидания; это не сдел�
 """
 
 
-def check_composition(value, editions: list[dict] | None, activity: dict | None) -> bool:
+def check_composition(value, editions: list[dict] | None, activity: dict | None,
+                      *, snapshot: Path | None = None) -> bool:
     if not isinstance(value, dict) or not isinstance(value.get("intro"), str):
         return False
     if not all(isinstance(value.get(k), list) for k in
@@ -321,11 +327,12 @@ def check_composition(value, editions: list[dict] | None, activity: dict | None)
                (("outcomes", ("id", "status", "detail")),
                 ("questions", ("question", "recommendation", "tradeoff"))) for x in value[name]):
         return False
-    validate_composition(value, editions or [], activity)
+    validate_composition(value, editions or [], activity, snapshot=snapshot)
     return True
 
 
-def parse_composition(text: str, editions: list[dict] | None = None, activity: dict | None = None) -> dict:
+def parse_composition(text: str, editions: list[dict] | None = None, activity: dict | None = None,
+                      *, snapshot: Path | None = None) -> dict:
     decoder = json.JSONDecoder()
     for index, character in enumerate(text):
         if character != "{":
@@ -334,19 +341,20 @@ def parse_composition(text: str, editions: list[dict] | None = None, activity: d
             value, _ = decoder.raw_decode(text, index)
         except json.JSONDecodeError:
             continue
-        if check_composition(value, editions, activity):
+        if check_composition(value, editions, activity, snapshot=snapshot):
             return value
     raise ValueError("product owner did not return the daily standup JSON contract")
 
 
-def compose_response(text: str, path: Path, attempt_id: str, packet: dict) -> dict:
+def compose_response(text: str, path: Path, attempt_id: str, packet: dict,
+                     *, snapshot: Path | None = None) -> dict:
     editions, activity = packet.get("previous_editions"), packet.get("daily_activity")
     try:
         receipt = json.loads(text)
     except json.JSONDecodeError:
         receipt = None
     if not isinstance(receipt, dict) or "standup_attempt" not in receipt:
-        return parse_composition(text, editions, activity)
+        return parse_composition(text, editions, activity, snapshot=snapshot)
     if (receipt.keys() != {"standup_attempt", "sha256"} or receipt["standup_attempt"] != attempt_id
             or not isinstance(receipt["sha256"], str)):
         raise ValueError("Квитанция ответа не принадлежит этой попытке оперативки")
@@ -364,13 +372,13 @@ def compose_response(text: str, path: Path, attempt_id: str, packet: dict) -> di
     if hashlib.sha256(raw).hexdigest() != receipt["sha256"]:
         raise ValueError("SHA256 полного ответа оперативки не совпадает с квитанцией")
     value = json.loads(raw.decode("utf-8"))
-    if not check_composition(value, editions, activity):
+    if not check_composition(value, editions, activity, snapshot=snapshot):
         raise ValueError("Полный файл ответа не содержит контракт оперативки")
     return value
 
 
-def compose(packet: dict, local_date: str) -> dict:
-    original = request = prompt(packet, local_date)
+def compose(packet: dict, local_date: str, *, snapshot: Path | None = None) -> dict:
+    original = request = prompt(packet, local_date, snapshot=snapshot)
     for attempt in range(2):
         with tempfile.TemporaryDirectory(prefix="daily-standup-") as directory:
             path = Path(directory) / "response.json"
@@ -391,9 +399,10 @@ def compose(packet: dict, local_date: str) -> dict:
                 import thread_tick
                 raise RuntimeError(thread_tick.engine_failure(result, "daily"))
             try:
-                data = compose_response(result.stdout or "", path, attempt_id, packet)
+                data = compose_response(result.stdout or "", path, attempt_id, packet, snapshot=snapshot)
                 apply_job_news(data, packet)
-                validate_composition(data, packet.get("previous_editions", []), packet.get("daily_activity"))
+                validate_composition(data, packet.get("previous_editions", []), packet.get("daily_activity"),
+                                     snapshot=snapshot)
                 return data
             except standup_activity.SourceUnavailable:
                 # Rewriting the answer cannot restore the verified source bytes.
@@ -515,7 +524,9 @@ def result_groups(data: dict) -> dict[str, list[str]]:
     groups = {}
     for row in data.get("daily_results", []):
         title = data["activity_directions"][row["direction"]]
-        groups.setdefault(title, []).append(f"{row['work']}: {row['detail']}")
+        detail = (" ".join(item["text"].strip() for item in row["conclusions"])
+                  if "conclusions" in row else row["detail"])  # saved older editions
+        groups.setdefault(title, []).append(f"{row['work']}: {detail}")
     return groups
 
 
@@ -658,26 +669,29 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
     failure = None
     stage = "sources"
     try:
-        packet = source_packet(moment)
-        packet["previous_editions"] = edition_context(previous_editions(legacy_path))
-        if mechanically_empty(packet) and not any(x.get("plans") for x in packet["previous_editions"][-1:]):
-            if pending:
-                return {**pending, "deferred": True}
-            return {"action": "skip", "reason": "all mechanical sources are empty"}
-        startup_context.require_size(startup_context.render(packet), startup_context.MAX_PACKET_CHARS, "daily packet")
-        stage = "composition"
-        data = compose(packet, local.date().isoformat())
-        validate_composition(data, packet["previous_editions"], packet.get("daily_activity"))
-        if packet.get("daily_activity") is not None:
-            data["activity_window"] = packet["daily_activity"]["window"]
-            data["activity_directions"] = {key: value["title"] for key, value in
-                                           packet["daily_activity"]["directions"].items()}
-        labels = {x["id"]: x["product"] for x in
-                  (packet["previous_editions"][-1]["plans"] if packet["previous_editions"] else [])}
-        for row in data["outcomes"]:
-            row["label"] = labels[row["id"]]
-        for index, row in enumerate(data["plans"], 1):
-            row["id"] = f"{event_id}:{index}"
+        with tempfile.TemporaryDirectory(prefix="daily-standup-sources-") as directory:
+            snapshot = Path(directory)
+            packet = source_packet(moment, snapshot=snapshot)
+            packet["previous_editions"] = edition_context(previous_editions(legacy_path))
+            if mechanically_empty(packet) and not any(x.get("plans") for x in packet["previous_editions"][-1:]):
+                if pending:
+                    return {**pending, "deferred": True}
+                return {"action": "skip", "reason": "all mechanical sources are empty"}
+            startup_context.require_size(startup_context.render(packet), startup_context.MAX_PACKET_CHARS, "daily packet")
+            stage = "composition"
+            data = compose(packet, local.date().isoformat(), snapshot=snapshot)
+            validate_composition(data, packet["previous_editions"], packet.get("daily_activity"),
+                                 snapshot=snapshot)
+            if packet.get("daily_activity") is not None:
+                data["activity_window"] = packet["daily_activity"]["window"]
+                data["activity_directions"] = {key: value["title"] for key, value in
+                                               packet["daily_activity"]["directions"].items()}
+            labels = {x["id"]: x["product"] for x in
+                      (packet["previous_editions"][-1]["plans"] if packet["previous_editions"] else [])}
+            for row in data["outcomes"]:
+                row["label"] = labels[row["id"]]
+            for index, row in enumerate(data["plans"], 1):
+                row["id"] = f"{event_id}:{index}"
     except (startup_context.InputLimitError, product_memory.ContentError,
             RuntimeError, ValueError, KeyError, TypeError, OSError, ImportError, subprocess.TimeoutExpired) as error:
         print(f"[daily {stage}] {type(error).__name__}: {error}", file=sys.stderr)

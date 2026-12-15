@@ -24,7 +24,7 @@ DATA = {"headline": "Work", "quiet": False, "waiting_count": 0,
         "extras": [], "removed": [], "waiting": []}
 
 
-def composition(packet, local_date):
+def composition(packet, local_date, *, snapshot=None):
     value = copy.deepcopy(DATA)
     value["plans"][0]["action"] += local_date + str(len(packet.get("previous_editions", [])))
     previous = packet.get("previous_editions", [])

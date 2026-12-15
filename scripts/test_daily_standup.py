@@ -193,7 +193,7 @@ class DailyStandupRendering(unittest.TestCase):
                             "threads": {"demo": {"title": "Demo"}}}),
                         mock.patch.object(daily, "source_packet", side_effect=
                             daily.startup_context.InputLimitError("source limit") if stage == "sources"
-                            else lambda *args: {"plan": "work", "snapshots": {}, "threads": {}}),
+                            else lambda *args, **kwargs: {"plan": "work", "snapshots": {}, "threads": {}}),
                         mock.patch.object(daily.subprocess, "run", return_value=
                             subprocess.CompletedProcess([], 2 if stage == "engine" else 0,
                                                         "invalid JSON", "")),
@@ -240,7 +240,7 @@ class DailyStandupRendering(unittest.TestCase):
                         "plan": "work", "snapshots": {}, "threads": {}, "wake_health": health}), \
                     mock.patch.object(daily, "wake_health", return_value=health), \
                     mock.patch.object(daily, "compose", side_effect=ValueError("parse") if refusal else
-                                      lambda *args: copy.deepcopy(SAMPLE)), \
+                                      lambda *args, **kwargs: copy.deepcopy(SAMPLE)), \
                     mock.patch.object(thread_tick, "MAIL_TO", "user@example.test"), \
                     mock.patch.object(thread_tick, "MAIL_SCRIPT", Path(__file__)), \
                     mock.patch.object(thread_tick, "MAIL_PYTHON", Path(__file__)), \
@@ -358,7 +358,7 @@ class PlanContinuity(unittest.TestCase):
                       mock.patch.object(thread_tick, 'MAIL_TO', 'user@example.test'),
                       mock.patch.object(thread_tick, 'MAIL_SCRIPT', Path(__file__)),
                       mock.patch.object(thread_tick, 'MAIL_PYTHON', Path(__file__)),
-                      mock.patch.object(daily, 'source_packet', side_effect=lambda *args:
+                      mock.patch.object(daily, 'source_packet', side_effect=lambda *args, **kwargs:
                           {'plan': 'work', 'snapshots': {}, 'threads': {}})]:
             self.enterContext(patch)
         self.mail = self.enterContext(mock.patch.object(thread_tick, 'send_mail', return_value='gmail-test'))
@@ -367,7 +367,7 @@ class PlanContinuity(unittest.TestCase):
         with outbound.Ledger() as ledger:
             return self.copy(ledger.thread('portfolio').get('daily_editions', []))
 
-    def compose(self, packet, date):
+    def compose(self, packet, date, *, snapshot=None):
         value = self.copy(SAMPLE)
         old = packet.get('previous_editions', [])
         value['plans'][0]['action'] = 'Подготовить итог ' + date + str(len(old))
