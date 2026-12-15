@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
@@ -27,6 +30,7 @@ ROUTER = HOME / "scripts" / "claude_product_owner.py"
 LOCAL_ZONE = ZoneInfo(os.environ.get("PRODUCT_OWNER_TIMEZONE", "Europe/Amsterdam"))
 SEND_HOUR = 8
 MODEL_TIMEOUT = 1800
+MAX_COMPOSITION_BYTES = 16 * 1024 * 1024
 FAILURE_RETRY_SECONDS = 3600
 EMPTY_NEGATIVES = ("не сделано", "не проверено", "ещё не", "еще не", "пока не")
 
@@ -246,7 +250,16 @@ daily_activity.window (начало открыто, конец включён; �
 Отрицательный опыт, частичный результат, проверка/установка продакта, доставка,
 давняя или дочерняя задача, остановка после работы и работа без прогона тоже могут
 дать результат. Событие прогона само по себе этого не доказывает. at — время действия
-по источнику; процитируй и датировку, и результат. no_change требует подтверждённое
+по источнику; процитируй и датировку, и результат.
+Для доставки Gmail по подтверждённому в отчёте задачи идентификатору открой
+её локальную квитанцию: python3 scripts/standup_activity.py --gmail-receipt TASK PROOF BYTES SHA256 MESSAGE_ID
+(TASK — каталог задачи, PROOF — её первичный отчёт, BYTES и SHA256 — его точные
+прочитанные байты). Приложи к evidence результата цитату этого отчёта с
+идентификатором, в gmail_receipt скопируй объект receipt из ответа команды,
+в at — её at. Используй Date квитанции для самой доставки, время сверки —
+только для отдельного действия. Не выводи время из идентификатора. Если дата
+доставки нужна, а квитанция её не подтверждает, поставь insufficient.
+no_change требует подтверждённое
 отсутствие результата; outside_scope — принадлежность исключённой области;
 duplicate — только ещё один след ТОЙ ЖЕ работы со ссылкой duplicate_of на result.
 Если факт не удаётся установить, insufficient: неполноту нельзя выдавать за тишину.
@@ -295,57 +308,100 @@ wake_health дверь добавит в ожидания; это не сдел�
 """
 
 
+def check_composition(value, editions: list[dict] | None, activity: dict | None) -> bool:
+    if not isinstance(value, dict) or not isinstance(value.get("intro"), str):
+        return False
+    if not all(isinstance(value.get(k), list) for k in
+               ("plans", "outcomes", "extras", "removed", "questions", "waiting")):
+        return False
+    if not all(isinstance(x, str) and x.strip() for k in ("extras", "removed", "waiting") for x in value[k]):
+        return False
+    if not all(isinstance(x, dict) and all(isinstance(x.get(k), str) and x[k].strip()
+               for k in keys) for name, keys in
+               (("outcomes", ("id", "status", "detail")),
+                ("questions", ("question", "recommendation", "tradeoff"))) for x in value[name]):
+        return False
+    validate_composition(value, editions or [], activity)
+    return True
+
+
 def parse_composition(text: str, editions: list[dict] | None = None, activity: dict | None = None) -> dict:
     decoder = json.JSONDecoder()
     for index, character in enumerate(text):
         if character != "{":
             continue
         try:
-            value, _ = decoder.raw_decode(text[index:])
+            value, _ = decoder.raw_decode(text, index)
         except json.JSONDecodeError:
             continue
-        if not isinstance(value, dict):
-            continue
-        if not isinstance(value.get("intro"), str):
-            continue
-        if not all(isinstance(value.get(k), list) for k in
-                   ("plans", "outcomes", "extras", "removed", "questions", "waiting")):
-            continue
-        if not all(isinstance(x, str) and x.strip() for k in ("extras", "removed", "waiting") for x in value[k]):
-            continue
-        if not all(isinstance(x, dict) and all(isinstance(x.get(k), str) and x[k].strip()
-                   for k in keys) for name, keys in
-                   (("outcomes", ("id", "status", "detail")),
-                    ("questions", ("question", "recommendation", "tradeoff"))) for x in value[name]):
-            continue
-        validate_composition(value, editions or [], activity)
-        return value
+        if check_composition(value, editions, activity):
+            return value
     raise ValueError("product owner did not return the daily standup JSON contract")
 
 
+def compose_response(text: str, path: Path, attempt_id: str, packet: dict) -> dict:
+    editions, activity = packet.get("previous_editions"), packet.get("daily_activity")
+    try:
+        receipt = json.loads(text)
+    except json.JSONDecodeError:
+        receipt = None
+    if not isinstance(receipt, dict) or "standup_attempt" not in receipt:
+        return parse_composition(text, editions, activity)
+    if (receipt.keys() != {"standup_attempt", "sha256"} or receipt["standup_attempt"] != attempt_id
+            or not isinstance(receipt["sha256"], str)):
+        raise ValueError("Квитанция ответа не принадлежит этой попытке оперативки")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Ответ оперативки требует собственный обычный файл")
+            raw = handle.read(MAX_COMPOSITION_BYTES + 1)
+    except OSError as error:
+        raise ValueError("Недоступен полный файл ответа этой попытки оперативки") from error
+    if len(raw) > MAX_COMPOSITION_BYTES:
+        raise ValueError(f"Ответ оперативки больше {MAX_COMPOSITION_BYTES} байт")
+    if hashlib.sha256(raw).hexdigest() != receipt["sha256"]:
+        raise ValueError("SHA256 полного ответа оперативки не совпадает с квитанцией")
+    value = json.loads(raw.decode("utf-8"))
+    if not check_composition(value, editions, activity):
+        raise ValueError("Полный файл ответа не содержит контракт оперативки")
+    return value
+
+
 def compose(packet: dict, local_date: str) -> dict:
-    request = prompt(packet, local_date)
+    original = request = prompt(packet, local_date)
     for attempt in range(2):
-        model_input = startup_context.checked_prompt(request)
-        result = subprocess.run(
-            [str(ROUTER), "--entry", "print"], input=model_input, text=True,
-            capture_output=True, cwd=HOME, env={**os.environ, "IS_SANDBOX": "1"},
-            timeout=MODEL_TIMEOUT, check=False)
-        if result.returncode != 0:
-            import thread_tick
-            raise RuntimeError(thread_tick.engine_failure(result, "daily"))
-        try:
-            data = parse_composition(result.stdout or "", packet.get("previous_editions", []), packet.get("daily_activity"))
-            apply_job_news(data, packet)
-            validate_composition(data, packet.get("previous_editions", []), packet.get("daily_activity"))
-            return data
-        except standup_activity.SourceUnavailable:
-            # Rewriting the answer cannot restore the verified source bytes.
-            raise
-        except (ValueError, KeyError, TypeError) as error:
-            if attempt:
+        with tempfile.TemporaryDirectory(prefix="daily-standup-") as directory:
+            path = Path(directory) / "response.json"
+            attempt_id = hashlib.sha256(f"{path}\0{request}".encode()).hexdigest()
+            receipt = json.dumps({"standup_attempt": attempt_id, "sha256": "<SHA256 файла>"}, ensure_ascii=False)
+            handoff = (
+                "Короткий ответ верни полным JSON сразу. Если он велик, запиши весь JSON UTF-8 "
+                f"в {json.dumps(str(path), ensure_ascii=False)} (до {MAX_COMPOSITION_BYTES} байт). "
+                "Допиши все поля, закрой файл, вычисли SHA256 полных байтов. В обычном ответе верни "
+                f"строго {receipt}, подставив вычисленный SHA256. Простая ссылка не принимается.\n\n"
+            )
+            model_input = startup_context.checked_prompt(handoff + request)
+            result = subprocess.run(
+                [str(ROUTER), "--entry", "print"], input=model_input, text=True,
+                capture_output=True, cwd=HOME, env={**os.environ, "IS_SANDBOX": "1"},
+                timeout=MODEL_TIMEOUT, check=False)
+            if result.returncode != 0:
+                import thread_tick
+                raise RuntimeError(thread_tick.engine_failure(result, "daily"))
+            try:
+                data = compose_response(result.stdout or "", path, attempt_id, packet)
+                apply_job_news(data, packet)
+                validate_composition(data, packet.get("previous_editions", []), packet.get("daily_activity"))
+                return data
+            except standup_activity.SourceUnavailable:
+                # Rewriting the answer cannot restore the verified source bytes.
                 raise
-            request = prompt(packet, local_date) + "\nПересобери один раз: " + str(error)
+            except (ValueError, KeyError, TypeError) as error:
+                if attempt:
+                    raise
+                request = original + "\nПересобери один раз: " + str(error)
     raise AssertionError("unreachable")
 
 
