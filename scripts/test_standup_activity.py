@@ -332,8 +332,9 @@ def test_manual_product_check_without_run_receipt_or_root_touch_is_candidate(run
     os.utime(nested.parent, (stale, stale))
     value = activity.collect(NOW,'UTC')
     assert [row['id'] for row in value['candidates']] == ['1']
-    assert value['candidates'][0]['product_records']['directories'] == [
-        {'directory':str(nested),'files':[{'name':'acceptance.json'}]}]
+    [group] = value['candidates'][0]['product_records']
+    assert group == {'directory': str(nested), 'files': [proof.name]}
+    assert activity.read_source(Path(group['directory']) / group['files'][0]) == proof.read_bytes()
     # A touch still asks the composer for a decision; freshness proves no work.
     proof.write_text('{}')
     inventory = activity.collect(NOW, 'UTC')
@@ -537,9 +538,8 @@ def test_installation_provenance_precedes_descent_and_names_alone_do_not_exclude
         activity.collect(NOW, 'UTC')  # identical backup name, unknown provenance
     monkeypatch.setattr(Path, 'iterdir', iterdir)
     inventory = activity.collect(NOW, 'UTC')
-    records = inventory['candidates'][0]['product_records']['directories']
-    assert str(report) in {str(Path(group['directory'])/item['name'])
-                           for group in records for item in group['files']}
+    records = inventory['candidates'][0]['product_records']
+    assert report in {Path(group['directory']) / name for group in records for name in group['files']}
     manifest.write_bytes(saved)
     bundle.write_bytes(b'Changed bundle')
     with pytest.raises(ValueError, match='Изменён установочный пакет'):

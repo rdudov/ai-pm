@@ -308,6 +308,13 @@ def manual_records(directory: Path, start: datetime) -> list[dict]:
             and entry.stat().st_mtime > start.timestamp()]
 
 
+def manual_record_manifest(records: list[dict]) -> list[dict]:
+    """Keep ordered full addresses for the path-only manual records."""
+    groups = startup_context.compact_records(records)["directories"]
+    return [{"directory": group["directory"], "files": [item["name"] for item in group["files"]]}
+            for group in groups]
+
+
 def window_facts(directory: Path, start: datetime, end: datetime, position: dict) -> tuple[list, dict]:
     """Reuse a fully read prefix, retaining the earliest possibly relevant page.
 
@@ -432,7 +439,7 @@ def _collect(moment: datetime, zone: str, positions: dict) -> dict:
         events, positions[str(directory)] = window_facts(directory, start, end, positions.get(str(directory), {}))
         candidates.append({"id": key, "title": task["title"], "projects": task.get("projects", []),
                            "sources": list(originals.values()), "events": events,
-                           "product_records": startup_context.compact_records(product_records) if product_records else {},
+                           "product_records": manual_record_manifest(product_records),
                            "observations": observations.get(key, [])})
     result = {"window": {"start": start.isoformat(), "end": end.isoformat(),
                          "timezone": zone, "interval": "(start,end]"},
