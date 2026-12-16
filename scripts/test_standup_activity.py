@@ -71,7 +71,7 @@ def document(inventory, disposition='result'):
         decisions.append({'id': candidate['id'], 'disposition': disposition,
                           'reason': 'Прочитаны датированные первичные результаты.',
                           'evidence': evidence, 'results': ([{'id':candidate['id']+'/1',
-                              'at':NOW.isoformat(), 'evidence':copy.deepcopy(evidence)}]
+                              'at':NOW.isoformat(), 'evidence_indexes':list(range(len(evidence)))}]
                               if disposition == 'result' else [])})
         if disposition == 'result':
             results.append({'direction': 'alpha', 'task_ids': [candidate['task_id']],
@@ -250,11 +250,12 @@ def test_gmail_delivery_is_bound_to_the_task_proof_and_receipt_date(runtime, mon
         activity.validate(value, {**inventory, "window": {**inventory["window"],
                           "start": NOW.isoformat(), "end": (NOW + timedelta(days=1)).isoformat()}})
 
-    evidence = result["evidence"]
-    result["evidence"] = [citation for citation in evidence if citation["source"] != str(proof)]
+    evidence = value["activity_assessments"][0]["evidence"]
+    indexes = result["evidence_indexes"]
+    result["evidence_indexes"] = [index for index in indexes if evidence[index]["source"] != str(proof)]
     with pytest.raises(ValueError, match="цитату подтверждения"):
         activity.validate(value, inventory)
-    result["evidence"] = evidence
+    result["evidence_indexes"] = indexes
     path.write_text(json.dumps({**metadata, "message_id": "foreign"}))
     with pytest.raises(activity.SourceUnavailable):
         activity.validate(value, inventory)
@@ -328,8 +329,9 @@ def test_appended_report_keeps_earlier_bytes_and_next_collection_reads_addition(
     report.write_text(report.read_text() + addition + "\n")
     activity.validate(answer, before)
 
-    answer["activity_assessments"][0]["results"][0]["evidence"][0] = {
-        "source": str(report), "quote": addition}
+    row = answer["activity_assessments"][0]
+    row["results"][0]["evidence_indexes"].append(len(row["evidence"]))
+    row["evidence"].append({"source": str(report), "quote": addition})
     with pytest.raises(ValueError, match="Цитата отсутствует в байтах описи"):
         activity.validate(answer, before)
 
@@ -374,16 +376,34 @@ def test_unrecoverable_inventory_drift_does_not_retry_composition(runtime, monke
     provider.assert_called_once()
 
 
-def test_same_work_multiple_traces_requires_one_confirmed_owner(runtime):
+def test_duplicate_is_one_observed_result_and_leaves_other_results_visible(runtime):
     task(runtime, 1); task(runtime, 2)
     inventory = activity.collect(NOW, 'UTC'); value = document(inventory)
-    value['activity_assessments'][1].update(disposition='duplicate', duplicate_of='1')
-    value['activity_assessments'][1]['results'] = []
-    value['daily_results'].pop()
+    row = value['activity_assessments'][1]
+    match, = row['results']
+    distinct = {**match, 'id': '2/2'}
+    row['results'].append(distinct)
+    match.update(duplicate_of='1/1', same_outcome='Обе записи подтверждают одно измерение.')
+    value['daily_results'][1]['conclusions'][0]['result_id'] = '2/2'
     activity.validate(value, inventory)
-    value['activity_assessments'][1]['duplicate_of'] = '2'
-    with pytest.raises(ValueError, match='Повтор требует'):
+    for wrong_target in ('1', '2/1', 'foreign/1'):
+        match['duplicate_of'] = wrong_target
+        with pytest.raises(ValueError, match='Повтор требует'):
+            activity.validate(value, inventory)
+    match['duplicate_of'] = '1/1'
+    row.update(disposition='duplicate', duplicate_of='1')
+    with pytest.raises(ValueError, match='Неизвестный исход'):
         activity.validate(value, inventory)
+
+
+@pytest.mark.parametrize("indexes", [[], [-1], [True], [999], [0, 0], ["0"]])
+def test_evidence_indexes_must_identify_distinct_citations_in_the_assessment(runtime, indexes):
+    task(runtime, 1)
+    inventory = activity.collect(NOW, "UTC")
+    answer = document(inventory)
+    answer["activity_assessments"][0]["results"][0]["evidence_indexes"] = indexes
+    with pytest.raises(ValueError, match="собственные цитаты"):
+        activity.validate(answer, inventory)
 
 
 def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runtime, monkeypatch):
@@ -424,10 +444,13 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     monkeypatch.setattr(daily.subprocess, 'run', provider)
     sender = mock.Mock(return_value='gmail-controlled')
     monkeypatch.setattr(thread_tick, 'send_mail', sender)
+    validate_activity = mock.Mock(wraps=activity.validate)
+    monkeypatch.setattr(activity, 'validate', validate_activity)
     assert daily.maybe_send(NOW)['action'] == 'send'
     provider.assert_called_once()
     assert len(snapshots) == 1 and not snapshots[0].exists()
     assert daily.maybe_send(NOW)['action'] == 'skip'
+    validate_activity.assert_called_once()
     sender.assert_called_once()
     msg = BytesParser(policy=policy.default).parsebytes(sender.call_args.kwargs['raw_message'])
     for kind in ('plain','html'):

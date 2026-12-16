@@ -188,12 +188,12 @@ def gmail_receipt(message_id: str) -> dict:
             "at": date.astimezone(timezone.utc).isoformat()}
 
 
-def validate_gmail_delivery(result: dict, root: Path) -> None:
+def validate_gmail_delivery(result: dict, evidence: list[dict], root: Path) -> None:
     reported = result["gmail_receipt"]
     message_id = reported.get("message_id") if isinstance(reported, dict) else None
     if not isinstance(message_id, str) or not message_id:
         raise ValueError("Квитанция Gmail требует цитату подтверждения этой доставки из задачи")
-    proof = next((Path(item["source"]) for item in result["evidence"]
+    proof = next((Path(item["source"]) for item in evidence
                   if Path(item["source"]).is_relative_to(root) and cites_gmail_id(item["quote"], message_id)), None)
     if proof is None:
         raise ValueError("Квитанция Gmail требует цитату подтверждения этой доставки из задачи")
@@ -589,6 +589,39 @@ def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | N
     return result
 
 
+def validate_citations(citations: list[dict], unit: dict, *, snapshot: Path | None) -> None:
+    by_path = {}
+    for citation in citations:
+        path, quote = citation["source"], citation["quote"]
+        if not isinstance(quote, str) or not quote.strip() or len(quote) > 2000:
+            raise ValueError("Нужна точная цитата до2000 знаков")
+        by_path.setdefault(path, []).append(citation)
+    if not set(unit["required_sources"]).issubset(by_path):
+        raise ValueError("Оценка требует чтение и цитаты полных findings/verification и первичных оснований")
+
+    originals = {item["source"]: item for item in unit["sources"]}
+    for path, items in by_path.items():
+        if path in originals:
+            ref = originals[path]
+            try:
+                body = read_inventory_source(Path(path), ref["bytes"], ref["sha256"], snapshot=snapshot)
+            except startup_context.InputLimitError as error:
+                raise SourceUnavailable(str(error)) from error
+        else:
+            # Addressable follow-up proof, not recursive discovery.
+            roots = [Path(unit["root"])]
+            if history := unit.get("history"):
+                roots.append(Path(history).resolve())
+            resolved = additional_source(Path(path), roots)
+            raw = read_source(resolved)
+            digest = hashlib.sha256(raw).hexdigest()
+            if any(item.get("sha256") != digest for item in items):
+                raise ValueError("Дополнительное основание изменилось или SHA256 неверен")
+            body = source_text(resolved, raw)
+        if any(item["quote"] not in body for item in items):
+            raise ValueError(f"Цитата отсутствует в байтах описи суток: {path}")
+
+
 def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> None:
     """Check identities, dated citations and visible coverage; never infer meaning."""
     candidates = assessment_units(inventory)
@@ -600,71 +633,54 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
     if sorted(ids) != sorted(candidates):
         raise ValueError("Каждый кандидат суток требует ровно одну оценку; чужие id запрещены")
     start, end = (instant(inventory["window"][key]) for key in ("start", "end"))
-    confirmed, result_tasks, duplicates = set(), {}, []
+    seen_results, result_tasks, duplicates = set(), {}, []
     for row in decisions:
         disposition = row["disposition"]
-        if disposition not in {"result", "no_change", "outside_scope", "duplicate", "insufficient"}:
+        if disposition not in {"result", "no_change", "outside_scope", "insufficient"} or "duplicate_of" in row:
             raise ValueError("Неизвестный исход проверки работы за сутки")
         if not isinstance(row.get("reason"), str) or not row["reason"].strip():
             raise ValueError("Каждая оценка требует объяснение по первичным фактам")
         if disposition == "insufficient":
             raise SourceUnavailable(f"Неполные источники задачи {row['id']}: {row['reason']}")
         if disposition == "result":
-            confirmed.add(row["id"])
             if not isinstance(row.get("results"), list) or not row["results"]:
                 raise ValueError("Подтверждённое основание требует отдельные результаты")
         elif row.get("results"):
             raise ValueError("Результат разрешён только подтверждённому основанию")
-        if disposition == "duplicate":
-            duplicates.append(row.get("duplicate_of"))
         # Even a 'no change' decision has to cite what was actually checked.
-        originals = {item["source"]: item for item in candidates[row["id"]]["sources"]}
-        if not isinstance(row.get("evidence"), list) or not row["evidence"]:
+        unit = candidates[row["id"]]
+        citations = row.get("evidence")
+        if not isinstance(citations, list) or not citations:
             raise ValueError("Оценка без прочитанного первичного источника")
-        required = set(candidates[row["id"]]["required_sources"])
-        root = Path(candidates[row["id"]]["root"])
-        if not required.issubset({citation["source"] for citation in row["evidence"]}):
-            raise ValueError("Оценка требует чтение и цитаты полных findings/verification и первичных оснований")
-        citations = list(row["evidence"])
+        validate_citations(citations, unit, snapshot=snapshot)
         for result in row.get("results", []):
             identity = result["id"]
-            if not isinstance(identity, str) or not identity.startswith(row["id"] + "/") or identity in result_tasks:
+            if (not isinstance(identity, str) or not identity.startswith(row["id"] + "/")
+                    or identity in seen_results):
                 raise ValueError("Каждый отдельный результат требует уникальный id основания/номер")
+            seen_results.add(identity)
             if not start < instant(result["at"]) <= end:
                 raise ValueError("Действие вне общего окна суток")
-            if not isinstance(result.get("evidence"), list) or not result["evidence"]:
+            indexes = result.get("evidence_indexes")
+            if ("evidence" in result or not isinstance(indexes, list) or not indexes
+                    or any(type(index) is not int or not 0 <= index < len(citations) for index in indexes)
+                    or len(indexes) != len(set(indexes))):
                 raise ValueError("Каждый результат требует собственные цитаты датировки и итога")
-            primary = candidates[row["id"]].get("primary_source")
-            if primary and primary not in {item["source"] for item in result["evidence"]}:
+            evidence = [citations[index] for index in indexes]
+            primary = unit.get("primary_source")
+            if primary and primary not in {item["source"] for item in evidence}:
                 raise ValueError("Результат должен цитировать собственное первичное основание")
-            result_tasks[identity] = candidates[row["id"]]["task_id"]
-            citations.extend(result["evidence"])
-        for citation in citations:
-            path, quote = citation["source"], citation["quote"]
-            if not isinstance(quote, str) or not quote.strip() or len(quote) > 2000:
-                raise ValueError("Нужна точная цитата до2000 знаков")
-            if path not in originals:
-                # Addressable follow-up proof, not recursive discovery. A
-                # returned digest binds the exact bytes opened by the model.
-                history = candidates[row["id"]].get("history")
-                roots = [root] + ([Path(history).resolve()] if history else [])
-                resolved = additional_source(Path(path), roots)
-                observed = source(resolved, quote=quote)
-                if citation.get("sha256") != observed["sha256"]:
-                    raise ValueError("Дополнительное основание изменилось или SHA256 неверен")
+            if "duplicate_of" in result:
+                target, reason = result["duplicate_of"], result.get("same_outcome")
+                if not isinstance(target, str) or not isinstance(reason, str) or not reason.strip():
+                    raise ValueError("Повтор требует ссылку на отдельный результат и объяснение совпадения")
+                duplicates.append(target)
             else:
-                ref = originals[path]
-                try:
-                    text = read_inventory_source(Path(path), ref["bytes"], ref["sha256"], snapshot=snapshot)
-                except startup_context.InputLimitError as error:
-                    raise SourceUnavailable(str(error)) from error
-                if quote not in text:
-                    raise ValueError(f"Цитата отсутствует в байтах описи суток: {path}")
-        for result in row.get("results", []):
+                result_tasks[identity] = unit["task_id"]
             if "gmail_receipt" in result:
-                validate_gmail_delivery(result, root)
-    if any(key not in confirmed for key in duplicates):
-        raise ValueError("Повтор требует ссылку на подтверждённую работу этой выборки")
+                validate_gmail_delivery(result, evidence, Path(unit["root"]))
+    if any(key not in result_tasks for key in duplicates):
+        raise ValueError("Повтор требует ссылку на отдельный видимый результат этой выборки")
     visible = []
     for row in results:
         if row.get("direction") not in inventory["directions"]:
@@ -694,7 +710,7 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
         visible.extend(identities)
     if sorted(visible) != sorted(result_tasks):
         raise ValueError("Каждый подтверждённый результат суток должен быть виден ровно один раз")
-    if confirmed and data.get("quiet"):
+    if result_tasks and data.get("quiet"):
         raise ValueError("Тихий день скрывает подтверждённые результаты")
 
 
