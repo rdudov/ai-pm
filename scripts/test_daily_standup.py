@@ -263,7 +263,7 @@ class DailyStandupRendering(unittest.TestCase):
                     value = copy.deepcopy(SAMPLE)
                     value.update(quiet=True, questions=[], extras=[], waiting=copy.deepcopy(waiting))
                     value['plans'][0].pop('id', None)
-                    previous = [{'event_id': 'daily:2026-11-15',
+                    previous = [{'event_id': 'daily:2026-11-15', 'body': 'Предыдущий выпуск.',
                                  'plans': [{'id': 'old', **value['plans'][0]}]}]
                     value['outcomes'] = [{'id': 'old', 'status': 'перенесено',
                                           'detail': 'Ждём ответа', 'deadline': '16.11',
@@ -444,17 +444,39 @@ class PlanContinuity(unittest.TestCase):
         thread_tick.deliver('portfolio', 'daily', 'Old', 'Full original plan', self.at, event_id='legacy')
         self.assertEqual(self.send(force=True)['action'], 'fail')
         self.assertEqual(self.edition(), [])
-        body = self.home / 'body.txt'; body.write_text('Full original plan')
+        body = self.home / 'body.txt'; body.write_bytes(b'Full original plan\r\nSecond line.\r\n')
         extraction = {'source_message_id': 'gmail-test', 'source_path': str(body),
                       'items': [{'id': 'legacy-1', 'product': 'Demo', 'action': 'Read sources',
                                  'source_text': 'Full original plan'}]}
         path = self.home / 'legacy.json'; path.write_text(json.dumps(extraction))
+        captured, = daily.previous_editions(path)
+        self.assertEqual(captured['body'].encode(), body.read_bytes())
         with mock.patch.object(thread_tick, 'send_mail', return_value=False):
             self.assertEqual(self.send(force=True, legacy_path=path)['action'], 'fail')
         self.assertEqual(self.edition(), [])
         self.assertEqual(self.send(force=True, legacy_path=path)['action'], 'send')
         self.assertEqual(self.edition()[-1]['composition']['outcomes'][0]['id'], 'legacy-1')
         self.assertEqual(self.send(force=True)['action'], 'skip')
+
+    def test_unavailable_previous_body_refuses_before_composition(self):
+        from datetime import timedelta
+        self.send()
+        previous = self.edition()
+        save_source = daily.standup_activity.inventory_source
+
+        def lose_body(path, raw, *, snapshot, **kwargs):
+            ref = save_source(path, raw, snapshot=snapshot, **kwargs)
+            daily.standup_activity.snapshot_address(snapshot, path, ref['bytes'], ref['sha256']).unlink()
+            return ref
+
+        at = self.at + timedelta(days=1)
+        with mock.patch.object(daily.standup_activity, 'inventory_source', side_effect=lose_body), \
+                mock.patch.object(daily, 'compose') as composer:
+            result = daily.maybe_send(at)
+        composer.assert_not_called()
+        self.assertEqual((result['action'], result['stage']), ('fail', 'sources'))
+        self.assertEqual(previous, self.edition())
+        self.assertFalse(daily.sent_today(at))
 
     def test_stale_composition_is_refused_under_delivery_lock(self):
         self.send()
@@ -481,8 +503,15 @@ class PlanContinuity(unittest.TestCase):
         new['waiting_count'] = 8
         new['waiting'] = ['Отчёт: ждём ответ партнёра, чтобы завершить выводы.',
                           'Архив: ждём новые котировки для обновления недельного отчёта.']
-        completed = subprocess.CompletedProcess([], 0, json.dumps(new), '')
-        with mock.patch.object(daily.subprocess, 'run', return_value=completed) as provider:
+        def compose_with_sources(*args, input, **kwargs):
+            context, = json.loads(input.split('Источник:\n', 1)[1])['previous_editions']
+            new['previous_edition_reads'] = [
+                {'source': context['body_source']['source'], 'quote': 'В работе'},
+                {'source': context['html_source']['source'], 'quote': '<h2>В работе</h2>'},
+            ]
+            return subprocess.CompletedProcess([], 0, json.dumps(new), '')
+
+        with mock.patch.object(daily.subprocess, 'run', side_effect=compose_with_sources) as provider:
             result = daily.maybe_send(self.at + timedelta(days=1))
         self.assertEqual(result['action'], 'send')
         editions = self.edition()
@@ -492,8 +521,13 @@ class PlanContinuity(unittest.TestCase):
         self.assertEqual(editions[1]['composition']['outcomes'][0]['id'], 'legacy-plan')
         sent_packet = json.loads(provider.call_args.kwargs['input'].split('Источник:\n', 1)[1])
         context = sent_packet['previous_editions'][0]
-        for key in ('body', 'html', 'plans', 'at', 'event_id', 'message_id', 'previous_event_id'):
+        for key in ('plans', 'at', 'event_id', 'message_id', 'previous_event_id'):
             self.assertEqual(context[key], original[key])
+        for field in ('body', 'html'):
+            self.assertNotIn(field, context)
+            ref = context[field + '_source']
+            self.assertEqual(ref['sha256'], daily.startup_context.digest_text(original[field]))
+            self.assertEqual(ref['bytes'], len(original[field].encode()))
         self.assertNotIn('composition', context)
         self.assertEqual(context['composition_source']['projection_sha256'],
                          daily.startup_context.digest_text(daily.startup_context.render(original['composition'])))
