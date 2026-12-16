@@ -79,11 +79,11 @@ def document(inventory, disposition='result'):
                             'work': 'Измерение',
                             'result_ids': [candidate['id'] + '/1'],
                             'summary': f'Получен результат варианта {candidate["id"]}.',
-                            'outcome_ids': []})
+                            'outcome_ids': [], 'plan_indexes': []})
     return {'intro': 'Продолжаю план.', 'headline': 'Получены результаты', 'plans': [],
-            'outcomes': [], 'rows': [], 'extras': [], 'removed': [], 'waiting': [],
+            'outcomes': [], 'extras': [], 'removed': [], 'waiting': [],
             'waiting_count': 0, 'questions': [], 'quiet': False,
-            'activity_assessments': decisions, 'daily_results': results}
+            'activity_assessments': decisions, 'rows': results}
 
 
 def test_full_inventory_is_not_a_plan_catalogue_status_date_or_first_n_filter(runtime):
@@ -120,7 +120,7 @@ def test_product_receipt_includes_old_task_and_validates_actual_proof(runtime):
     activity.validate(complete, value)
     root_only = copy.deepcopy(complete)
     root_only['activity_assessments'] = [row for row in complete['activity_assessments'] if row['id'] == '1']
-    root_only['daily_results'] = complete['daily_results'][:1]
+    root_only['rows'] = complete['rows'][:1]
     with pytest.raises(ValueError, match='Каждый кандидат'):
         activity.validate(root_only, value)
     unread = copy.deepcopy(complete)
@@ -172,9 +172,9 @@ def test_closed_coverage_refuses_false_success(runtime, bad):
     if bad == 'missing': value['activity_assessments'] = []
     if bad == 'duplicate': value['activity_assessments'] *= 2
     if bad == 'foreign': value['activity_assessments'][0]['id'] = '999'
-    if bad == 'invisible': value['daily_results'] = []
-    if bad == 'twice': value['daily_results'] *= 2
-    if bad == 'wrong_direction': value['daily_results'][0]['direction'] = 'excluded'
+    if bad == 'invisible': value['rows'] = []
+    if bad == 'twice': value['rows'] *= 2
+    if bad == 'wrong_direction': value['rows'][0]['direction'] = 'excluded'
     if bad == 'quiet': value['quiet'] = True
     if bad == 'insufficient': value['activity_assessments'][0]['disposition'] = 'insufficient'
     if bad == 'no_quote': value['activity_assessments'][0]['evidence'] = []
@@ -286,7 +286,7 @@ def test_composer_reads_only_the_current_receipted_complete_file(runtime, monkey
         if second == "partial":
             blob = blob[:-1]
         elif second == "incomplete":
-            blob = json.dumps({**answer, "daily_results": []}).encode()
+            blob = json.dumps({**answer, "rows": []}).encode()
         if second == "symlink":
             other = runtime[0] / "other.json"
             other.write_bytes(blob)
@@ -385,7 +385,7 @@ def test_duplicate_is_one_observed_result_and_leaves_other_results_visible(runti
     distinct = {**match, 'id': '2/2'}
     row['results'].append(distinct)
     match.update(duplicate_of='1/1', same_outcome='Обе записи подтверждают одно измерение.')
-    value['daily_results'][1]['result_ids'] = ['2/2']
+    value['rows'][1]['result_ids'] = ['2/2']
     activity.validate(value, inventory)
     for wrong_target in ('1', '2/1', 'foreign/1'):
         match['duplicate_of'] = wrong_target
@@ -414,9 +414,9 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
                  'result':'Ответ', 'deadline':'Вчера'} for i in range(5)]
     editions = [{'event_id':'daily:2026-12-14', 'plans':previous, 'body':'Previous edition'}]
     value['outcomes'] = [{'id':p['id'], 'status':'получилось', 'detail':'Проверка завершена.'} for p in previous]
-    for i in range(5): value['daily_results'][i]['outcome_ids'] = [previous[i]['id']]
+    for i in range(5): value['rows'][i]['outcome_ids'] = [previous[i]['id']]
     value['plans'] = [{'product':'Следующая проверка', 'action':'Проверить иной вариант', 'result':'Сравнение', 'deadline':'Завтра'}]
-    value['rows'] = [{'work':'Продолжение', 'outcome_ids':[], 'plan_indexes':[0]}]
+    value['rows'][0]['plan_indexes'] = [0]
     ledger_path = runtime[0] / 'outbound.json'
     monkeypatch.setattr(outbound, 'LEDGER', ledger_path)
     with outbound.Ledger() as ledger:
@@ -462,17 +462,51 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     assert 'вопросов' not in str(msg['Subject'])
     for kind in ('plain','html'):
         body = msg.get_body(preferencelist=(kind,)).get_content()
-        assert 'За сутки:' in body and 'UTC' in body
+        assert 'В работе' in body and 'За сутки:' not in body
+        assert 'Итоги прежнего плана' not in body
         assert 'следующих шагов 1' in body
         assert 'новое' not in body
-        for row in value['daily_results']:
+        for row in value['rows']:
             assert body.count(row['summary']) == 1
     with outbound.Ledger() as ledger:
         actual = ledger.thread('portfolio')['daily_editions'][-1]
     assert len(actual['composition']['outcomes']) == 5
     assert actual['previous_event_id'] == editions[0]['event_id']
-    assert len(actual['composition']['daily_results']) == 20
-    assert '<table' in actual['html']
+    assert len(actual['composition']['rows']) == 20
+    assert actual['html'].count('<table') == 1
+    assert actual['html'].count('<tr>') == 21
+    assert daily.table_rows(actual['composition'])[0][2] == 'Проверить иной вариант → Сравнение'
+    assert daily.table_rows(actual['composition'])[-1][2:] == ['—', '—']
+
+
+@pytest.mark.parametrize('bad', ['separate', 'blank', 'placeholder', 'too_long', 'line_break', 'unlinked',
+                                  'foreign_result', 'foreign_promise', 'foreign_plan'])
+def test_response_rejects_unrenderable_or_unlinked_table(runtime, bad):
+    task(runtime, 1)
+    inventory = activity.collect(NOW, 'UTC')
+    value = document(inventory)
+    row = value['rows'][0]
+    if bad == 'separate':
+        value['daily_results'] = value['rows']
+        value['rows'] = []
+    elif bad == 'blank':
+        row['summary'] = ' '
+    elif bad == 'placeholder':
+        row['summary'] = '—'
+    elif bad == 'too_long':
+        row['summary'] = 'я' * 91
+    elif bad == 'line_break':
+        row['summary'] += '\n'
+    elif bad == 'unlinked':
+        row['result_ids'] = []
+    elif bad == 'foreign_result':
+        row['result_ids'] = ['2/1']
+    elif bad == 'foreign_promise':
+        row['outcome_ids'] = ['unknown']
+    elif bad == 'foreign_plan':
+        row['plan_indexes'] = [0]
+    with pytest.raises(ValueError):
+        daily.parse_composition(json.dumps(value), [], inventory)
 
 
 def test_no_actual_work_is_assessed_explicitly_and_cannot_be_fabricated_by_freshness(runtime):
@@ -481,7 +515,7 @@ def test_no_actual_work_is_assessed_explicitly_and_cannot_be_fabricated_by_fresh
     for disposition in ('no_change','outside_scope'):
         value = document(inventory, disposition)
         activity.validate(value, inventory)
-        value['daily_results'] = [{'direction': 'alpha', 'task_ids': ['1'], 'work': 'False',
+        value['rows'] = [{'direction': 'alpha', 'task_ids': ['1'], 'work': 'False',
                                    'result_ids': ['1/1'], 'summary': 'False', 'outcome_ids': []}]
         with pytest.raises(ValueError, match='подтверждённ'):
             activity.validate(value, inventory)
@@ -523,15 +557,16 @@ def test_addressed_primary_proof_is_digest_bound_and_confined_before_read(runtim
         assert all(str(call.args[0]) != citation['source'] for call in read.call_args_list)
 
 
-def test_prior_result_without_future_action_leaves_current_work_table():
+def test_prior_result_without_future_action_stays_in_yesterday_column():
     value = {'plans':[], 'outcomes':[{'id':'prior','status':'получилось','detail':'Итог закрыт'}],
              'rows':[{'work':'Законченная проверка','outcome_ids':['prior'],'plan_indexes':[]}],
              'intro':'', 'headline':'Итог', 'quiet':False,'waiting_count':0,
              'extras':[], 'questions':[], 'removed':[], 'waiting':[]}
     for body in (daily.render_plain(value), daily.render_html(value)):
-        assert 'Итоги прежнего плана' in body
+        assert 'Итоги прежнего плана' not in body
         assert body.count('Итог закрыт') == 1
-        assert 'В работе' not in body and '<table' not in body
+        assert 'В работе' in body
+    assert daily.table_rows(value) == [['Законченная проверка', '✓ Итог закрыт', '—', '—']]
 
 
 def test_manual_product_check_without_run_receipt_or_root_touch_is_candidate(runtime):
@@ -554,7 +589,7 @@ def test_manual_product_check_without_run_receipt_or_root_touch_is_candidate(run
     value = document(inventory, 'no_change')
     value['quiet'] = True
     activity.validate(value, inventory)
-    assert not value['daily_results']
+    assert not value['rows']
 
 
 def test_goal_and_receipt_share_one_primary_assessment_with_all_checkpoints(runtime):
@@ -633,15 +668,14 @@ def test_two_different_results_of_one_source_can_share_one_summary(runtime):
     value['activity_assessments'][0]['results'].append(second)
     with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
         activity.validate(value,inventory)
-    row = value['daily_results'][0]
+    row = value['rows'][0]
     row['result_ids'].append('1/2')
     row['summary'] = 'Оба варианта проверили на копии. Внедрение пока не подтверждено.'
     daily.validate_composition(value, [], inventory)
-    assert daily.result_groups({**value, 'activity_directions': {'alpha': 'Работа'}}) == {
-        'Работа': [f"{row['work']}: {row['summary']}"]}
+    assert daily.table_rows(value) == [[row['work'], row['summary'], '—', '—']]
     summary = row.pop('summary')
     with pytest.raises(ValueError, match='Нужен краткий итог'):
-        activity.validate(value, inventory)
+        daily.validate_composition(value, [], inventory)
     row['summary'] = summary
     row['result_ids'][1] = '1/1'
     with pytest.raises(ValueError,match='Каждый подтверждённый результат'):

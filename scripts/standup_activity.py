@@ -631,8 +631,8 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
     """Check identities and citations from each assessment to the brief report."""
     candidates = assessment_units(inventory)
     decisions = data.get("activity_assessments")
-    results = data.get("daily_results")
-    if not isinstance(decisions, list) or not isinstance(results, list):
+    rows = data.get("rows")
+    if not isinstance(decisions, list) or not isinstance(rows, list):
         raise ValueError("Нужна оценка всей выборки и видимые итоги суток")
     ids = [row["id"] for row in decisions]
     if sorted(ids) != sorted(candidates):
@@ -690,27 +690,19 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
     if any(key not in result_tasks for key in duplicates):
         raise ValueError("Повтор требует ссылку на отдельный видимый результат этой выборки")
     reported = []
-    for row in results:
+    for row in rows:
+        identities = row.get("result_ids", [])
+        if not identities:
+            continue
         if row.get("direction") not in inventory["directions"]:
             raise ValueError("Итог относится к исключённому или чужому направлению")
         if not isinstance(row.get("task_ids"), list) or not row["task_ids"]:
             raise ValueError("Итог суток требует подтверждённые работы")
-        identities = row.get("result_ids")
-        if ("detail" in row or "conclusions" in row or not isinstance(identities, list)
-                or not identities or not all(isinstance(identity, str) for identity in identities)):
+        if not isinstance(identities, list) or not all(isinstance(identity, str) for identity in identities):
             raise ValueError("Краткий итог требует явные ссылки на результаты")
         if (any(identity not in result_tasks for identity in identities)
                 or sorted(row["task_ids"]) != sorted({result_tasks[identity] for identity in identities})):
             raise ValueError("Итог ссылается на чужие или неподтверждённые работы")
-        work = row.get("work")
-        if not isinstance(work, str) or not work.strip() or len(work) > 90 or len(work.splitlines()) != 1:
-            raise ValueError("Итог суток требует короткое поле work до 90 знаков")
-        summary = row.get("summary")
-        if (not isinstance(summary, str) or not summary.strip()
-                or len(summary) > 600 or len(summary.splitlines()) != 1):
-            raise ValueError("Нужен краткий итог суток в одной строке до 600 знаков")
-        if not isinstance(row.get("outcome_ids"), list):
-            raise ValueError("Итог суток требует явную связь с прежними обещаниями")
         reported.extend(identities)
     if sorted(reported) != sorted(result_tasks):
         raise ValueError("Каждый подтверждённый результат суток должен быть связан с итогом ровно один раз")

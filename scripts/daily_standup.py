@@ -214,9 +214,10 @@ def validate_composition(data: dict, editions: list[dict], activity: dict | None
         standup_activity.validate(data, activity, snapshot=snapshot)
     # Keep the existing plan guard off assessment evidence and daily summaries.
     # A summary can plainly report an unresolved or unconfirmed outcome.
-    text = json.dumps({k: v for k, v in data.items()
-                       if k not in {"activity_assessments", "daily_results", "previous_edition_reads"}},
-                      ensure_ascii=False).casefold()
+    plan_text = {k: v for k, v in data.items()
+                 if k not in {"activity_assessments", "previous_edition_reads", "rows"}}
+    plan_text["rows"] = [{k: v for k, v in row.items() if k != "summary"} for row in data["rows"]]
+    text = json.dumps(plan_text, ensure_ascii=False).casefold()
     if any(phrase in text for phrase in EMPTY_NEGATIVES):
         raise ValueError("Препятствие нужно превратить в действие или вопрос")
 
@@ -229,25 +230,24 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 "outcomes":[{{"id":"прежний id","status":"получилось|частично|перенесено|снято",
 "detail":"краткий итог","deadline":"при переносе — когда","approach":"другой путь"}}],
 "plans":[{{"product":"предмет работы без внутренних номеров","action":"действие","result":"результат","deadline":"срок"}}],
-"rows":[{{"work":"предмет работы без внутренних номеров","outcome_ids":["прежний id"],"plan_indexes":[0]}}],
+"rows":[{{"work":"предмет работы без внутренних номеров",
+"outcome_ids":["связанные прежние обещания"],"plan_indexes":[0],
+"direction":"ключ действующего направления из daily_activity.directions",
+"task_ids":["id задач этих результатов"],"result_ids":["id подтверждённых исходов"],
+"summary":"краткий итог и существенная остановка для ячейки Вчера"}}],
 "activity_assessments":[{{"id":"id кандидата ИЛИ его observations из daily_activity","disposition":"result|no_change|outside_scope|insufficient",
 "reason":"что установлено по фактам",
 "evidence":[{{"source":"точный адрес из sources основания","quote":"дословный фрагмент первичного источника"}}],
 "results":[{{"id":"id основания/порядковый номер","at":"ISO8601 с зоной",
 "finding":"внутренний вывод по действию и результату","evidence_indexes":[0]}}]}}],
-"daily_results":[{{"direction":"ключ действующего направления из daily_activity.directions",
-"task_ids":["id задач этих результатов"],
-"work":"предмет работы без внутренних номеров",
-"result_ids":["все id подтверждённых исходов, связанных с этим итогом"],
-"summary":"кратко: чем занимались, к чему пришли и где остановились",
-"outcome_ids":["прежние обещания, чей итог уже показан этим пунктом"]}}],
 "extras":["важная новость"],"removed":[],"waiting":["понятное важное ожидание"],
 "waiting_count":0,"quiet":false,
 "questions":[{{"question":"выбор","recommendation":"совет","tradeoff":"цена"}}]}}
-Порядок: загрузка, вопросы, главное (до трёх), итоги суток по направлениям,
-таблица (до восьми строк, ячейка до 90 знаков), ожидания, снятое. Новостей и инициатив может не быть.
+Порядок: загрузка, вопросы, главное (до трёх), единая таблица «В работе»,
+ожидания и снятое. Колонки: Работа | Вчера | Сегодня → результат | Срок.
 Каждый прежний id получает один outcomes. Каждый неснятый итог привяжи один раз
-в rows.outcome_ids или daily_results.outcome_ids, каждый шаг — в rows.plan_indexes.
+в rows.outcome_ids, каждый шаг — в rows.plan_indexes. Массивы могут быть пустыми.
+У строки без подтверждённых исходов опусти direction, task_ids, result_ids и summary.
 daily_activity перечисляет кандидатов. Для каждого открой полные findings/verification
 при наличии и датированные основания. В product_records адреса свежих материалов
 продакта заданы как directory/files. Читай проверки, установку и доставку, в том числе
@@ -307,23 +307,25 @@ same_outcome с коротким объяснением, какой вывод �
 пересечении свяжи только совпавшее, сохрани остальные отдельные выводы. Перед
 выдачей сверь каждый пропуск с прочитанным первичным текстом: что именно уже
 показано, что осталось существенным, и чем обоснованы no_change и outside_scope.
-Свяжи каждый результат без duplicate_of с одним пунктом через result_ids.
-task_ids — точно задачи этих результатов. Письмо использует work и summary.
-Объединяй близкие результаты по делу владельца. Одной-двумя короткими фразами
-передай изменение и существенную остановку, препятствие или следующее действие.
-Отдельные дела должны оставаться различимыми. Проверь каждое дело и важную
-оговорку по finding и цитатам, включая самостоятельные выводы при частичном
-пересечении. Подробности замеров, промежуточные проверки и служебные обозначения
-оставь в оценках. Отличай опыт от внедрения, задержку данных от нуля и ожидание
-от сделанного. Отсутствие нового подтверждения само по себе не сбой.
-work до90, summary до600, каждое поле в одну строку. Число пунктов зависит от дел
-за сутки, восемь строк плана и прошлые письма охват не ограничивают.
-Один итог не повторяй в Главное, За сутки и таблице: если он закрывает прежнее
-обещание, свяжи его через daily_results.outcome_ids и убери этот id из rows.
-Завершённое за сутки показывай в итогах; rows нового выпуска оставь для будущих
-действий. Короткий план не ограничивает число итогов за сутки. Число plans означает
-только будущие шаги, не число работ за сутки. quiet запрещён при наличии result.
-Вчера: ✓ получилось, ◐ частично, → перенесено; снятое с ✗ отдельно.
+Свяжи каждый результат без duplicate_of ровно с одной строкой через result_ids.
+task_ids — точно задачи этих результатов. В «Вчера» этой строки показывается summary.
+Собирай строку по делу владельца. Разные дела одной задачи могут получить разные
+строки, общий результат нескольких задач — одну. Коротко укажи изменение и существенную
+остановку или препятствие. Проверь каждое дело и важную оговорку по finding и цитатам,
+включая самостоятельные выводы при частичном пересечении. Подробности оставь в оценках.
+Отличай опыт от внедрения, задержку данных от нуля и ожидание от сделанного.
+Сопоставь работу с прежним обещанием и реальным следующим шагом по смыслу. Дай их
+в той же строке, когда они связаны. Если есть outcome_ids и result_ids, summary
+покрывает также существенные итоги связанных обещаний, включая то, что совпало
+лишь частично. Совпадающий вывод напиши один раз. Для строки только с прежним
+итогом берётся outcomes со знаками ✓ получилось, ◐ частично, → перенесено.
+Снятое с ✗ отдельно. Строка только с новым шагом получает прочерк в «Вчера».
+Завершённое, остановленное и внеплановое оставь в таблице с итогом. Если продолжения
+нет, plan_indexes пуст; не придумывай действие или срок.
+Все ячейки в одну строку до 90 знаков. Максимум восемь строк с новыми шагами.
+Число строк с результатом без будущего шага зависит от сделанных дел.
+Один итог не повторяй в Главном и таблице. Число plans означает только будущие
+шаги, не число работ за сутки. quiet запрещён при наличии result.
 План называет действие, результат и срок; второй день без продвижения требует
 другого подхода или вопроса. Один изменённый срок другим подходом не считается.
 Снятие объясни; ожидания не превращай в ежедневное действие.
@@ -491,17 +493,18 @@ def ends_sentence(text: str) -> str:
 STATUS_MARKS = {"получилось": "✓", "частично": "◐", "перенесено": "→"}
 
 
-def table_rows(data: dict, *, planned: bool | None = None) -> list[list[str]]:
+def table_rows(data: dict) -> list[list[str]]:
     outcomes = {row["id"]: row for row in data["outcomes"]}
     rows = []
     for row in data["rows"]:
-        if planned is not None and bool(row["plan_indexes"]) != planned:
-            continue
-        yesterday = "; ".join(
-            f"{STATUS_MARKS[outcomes[key]['status']]} {outcomes[key]['detail']}" +
-            (f"; {outcomes[key]['deadline']}; {outcomes[key]['approach']}"
-             if outcomes[key]['status'] == 'перенесено' else '')
-            for key in row["outcome_ids"]) or "—"
+        if row.get("result_ids"):
+            yesterday = row["summary"]
+        else:
+            yesterday = "; ".join(
+                f"{STATUS_MARKS[outcomes[key]['status']]} {outcomes[key]['detail']}" +
+                (f"; {outcomes[key]['deadline']}; {outcomes[key]['approach']}"
+                 if outcomes[key]['status'] == 'перенесено' else '')
+                for key in row["outcome_ids"]) or "—"
         plans = [data["plans"][index] for index in row["plan_indexes"]]
         rows.append([row["work"], yesterday,
                      "; ".join(f"{p['action']} → {p['result']}" for p in plans) or "—",
@@ -516,10 +519,10 @@ def removed_rows(data: dict) -> list[str]:
 
 def validate_compact(data: dict) -> None:
     def bounded(text, limit):
-        if not isinstance(text, str) or len(text) > limit or len(text.splitlines()) > 1:
+        if not isinstance(text, str) or len(text) > limit or text != "".join(text.splitlines()):
             raise ValueError(f"Короткое поле превышает {limit} знаков или одну строку")
-    if not isinstance(data.get("rows"), list) or len(data["rows"]) > 8:
-        raise ValueError("Таблица: максимум восемь строк")
+    if not isinstance(data.get("rows"), list) or "daily_results" in data:
+        raise ValueError("Все итоги и шаги должны быть в единой таблице")
     if len(data["extras"]) > 3:
         raise ValueError("Главное: максимум три новости")
     if type(data.get("waiting_count")) is not int or data["waiting_count"] < 0:
@@ -540,15 +543,29 @@ def validate_compact(data: dict) -> None:
         for key in ("question", "recommendation", "tradeoff"):
             bounded(question[key], 180)
     expected = [row["id"] for row in data["outcomes"] if row["status"] != "снято"]
-    actual = [key for row in data.get("daily_results", []) for key in row["outcome_ids"]]
-    indexes = []
+    actual, indexes = [], []
+    planned_rows = 0
     for row in data["rows"]:
         if not isinstance(row, dict) or not isinstance(row.get("outcome_ids"), list) or not isinstance(row.get("plan_indexes"), list):
             raise ValueError("Строка требует связи с итогами и планом")
-        if not row["outcome_ids"] and not row["plan_indexes"]:
+        result_ids = row.get("result_ids", [])
+        if not isinstance(result_ids, list):
+            raise ValueError("Нужен список подтверждённых результатов строки")
+        if not (result_ids or row["outcome_ids"] or row["plan_indexes"]):
             raise ValueError("Пустая строка работы")
+        if not isinstance(row.get("work"), str) or not row["work"].strip():
+            raise ValueError("Строка требует название работы")
+        if result_ids:
+            summary = row.get("summary")
+            if not isinstance(summary, str) or summary.strip() in {"", "—"}:
+                raise ValueError("Нужен краткий итог подтверждённой работы в ячейке «Вчера»")
+        elif any(key in row for key in ("summary", "direction", "task_ids")):
+            raise ValueError("Краткий итог требует подтверждённые результаты строки")
         actual += row["outcome_ids"]
         indexes += row["plan_indexes"]
+        planned_rows += bool(row["plan_indexes"])
+    if planned_rows > 8:
+        raise ValueError("Таблица: максимум восемь строк с планом")
     if sorted(actual) != sorted(expected) or any(type(x) is not int for x in indexes) or sorted(indexes) != list(range(len(data["plans"]))):
         raise ValueError("Каждый итог и новый шаг должны быть видимы ровно один раз")
     for row in table_rows(data):
@@ -573,27 +590,6 @@ def waiting_items(data: dict) -> list[str]:
     return ([value] if value else []) if isinstance(value, str) else value
 
 
-def result_groups(data: dict) -> dict[str, list[str]]:
-    groups = {}
-    for row in data.get("daily_results", []):
-        title = data["activity_directions"][row["direction"]]
-        if "summary" in row:
-            summary = row["summary"]
-        elif "conclusions" in row:  # Saved editions from before the brief format.
-            summary = " ".join(item["text"].strip() for item in row["conclusions"])
-        else:
-            summary = row["detail"]
-        groups.setdefault(title, []).append(f"{row['work']}: {summary}")
-    return groups
-
-
-def result_heading(data: dict) -> str:
-    window = data["activity_window"]
-    start, end = (datetime.fromisoformat(window[key]).astimezone(timezone.utc)
-                  for key in ("start", "end"))
-    return f"За сутки: {start:%d.%m %H:%M} — {end:%d.%m %H:%M} UTC"
-
-
 def render_plain(data: dict) -> str:
     waiting = waiting_items(data)
     waits = ["", "Ждём событий"] + [f"- {x}" for x in waiting] if waiting else []
@@ -608,16 +604,10 @@ def render_plain(data: dict) -> str:
             for i, q in enumerate(data['questions'], 1)]
     if data['extras']:
         parts += ["", "Главное"] + [f"- {x}" for x in data['extras']]
-    if data.get("daily_results"):
-        parts += ["", result_heading(data)]
-        for title, items in result_groups(data).items():
-            parts += [title] + [f"- {item}" for item in items]
-    prior = table_rows(data, planned=False)
-    if prior:
-        parts += ["", "Итоги прежнего плана"] + [f"- {row[0]}: {row[1]}" for row in prior]
-    if table_rows(data, planned=True):
+    rows = table_rows(data)
+    if rows:
         parts += ["", "В работе", "Работа | Вчера | Сегодня → результат | Срок"]
-        parts += [' | '.join(row) for row in table_rows(data, planned=True)]
+        parts += [' | '.join(row) for row in rows]
     parts += waits
     if removed_rows(data):
         parts += ["", "Снято: " + "; ".join(removed_rows(data))]
@@ -640,18 +630,11 @@ def render_html(data: dict) -> str:
                 for q in data['questions']) + '</ol>'
         if data['extras']:
             content += '<h2>Главное</h2><ul>' + ''.join(f'<li>{escape(x)}</li>' for x in data['extras']) + '</ul>'
-        if data.get("daily_results"):
-            content += f'<h2>{escape(result_heading(data))}</h2>'
-            for title, items in result_groups(data).items():
-                content += f'<h3>{escape(title)}</h3><ul>' + ''.join(f'<li>{escape(item)}</li>' for item in items) + '</ul>'
-        prior = table_rows(data, planned=False)
-        if prior:
-            content += '<h2>Итоги прежнего плана</h2><ul>' + ''.join(
-                f'<li>{escape(row[0])}: {escape(row[1])}</li>' for row in prior) + '</ul>'
-        if table_rows(data, planned=True):
+        rows = table_rows(data)
+        if rows:
             content += '<h2>В работе</h2><table><thead><tr>' + ''.join(
                 f'<th>{x}</th>' for x in ('Работа', 'Вчера', 'Сегодня → результат', 'Срок')) + '</tr></thead><tbody>'
-            content += ''.join('<tr>' + ''.join(f'<td>{escape(cell)}</td>' for cell in row) + '</tr>' for row in table_rows(data, planned=True))
+            content += ''.join('<tr>' + ''.join(f'<td>{escape(cell)}</td>' for cell in row) + '</tr>' for row in rows)
             content += '</tbody></table>'
         content += waits
         if removed_rows(data):
@@ -660,7 +643,7 @@ def render_html(data: dict) -> str:
 <meta name=viewport content="width=device-width, initial-scale=1">
 <style>body{{margin:0;color:#202124;font:16px/1.45 Arial,sans-serif}}
 .card{{max-width:1000px;margin:auto;padding:20px;overflow-wrap:anywhere}}
-h1{{font-size:24px}}h2{{font-size:18px;margin:20px 0 8px}}h3{{font-size:16px;margin:12px 0 6px}}li{{margin:6px 0}}
+h1{{font-size:24px}}h2{{font-size:18px;margin:20px 0 8px}}li{{margin:6px 0}}
 table{{border-collapse:collapse;width:100%;table-layout:fixed;font-size:14px}}
 th,td{{text-align:left;vertical-align:top;border-bottom:1px solid #ddd;padding:8px 5px}}
 th:last-child,td:last-child{{width:14%}}
@@ -740,8 +723,6 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
             data = compose(packet, local.date().isoformat(), snapshot=snapshot)
             if packet.get("daily_activity") is not None:
                 data["activity_window"] = packet["daily_activity"]["window"]
-                data["activity_directions"] = {key: value["title"] for key, value in
-                                               packet["daily_activity"]["directions"].items()}
             labels = {x["id"]: x["product"] for x in
                       (packet["previous_editions"][-1]["plans"] if packet["previous_editions"] else [])}
             for row in data["outcomes"]:
