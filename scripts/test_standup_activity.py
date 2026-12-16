@@ -71,13 +71,14 @@ def document(inventory, disposition='result'):
         decisions.append({'id': candidate['id'], 'disposition': disposition,
                           'reason': 'Прочитаны датированные первичные результаты.',
                           'evidence': evidence, 'results': ([{'id':candidate['id']+'/1',
-                              'at':NOW.isoformat(), 'evidence_indexes':list(range(len(evidence)))}]
+                              'at':NOW.isoformat(), 'finding':'Проверили вариант на копии.',
+                              'evidence_indexes':list(range(len(evidence)))}]
                               if disposition == 'result' else [])})
         if disposition == 'result':
             results.append({'direction': 'alpha', 'task_ids': [candidate['task_id']],
                             'work': 'Измерение',
-                            'conclusions': [{'result_id': candidate['id'] + '/1',
-                                             'text': f'Получен результат варианта {candidate["id"]}.'}],
+                            'result_ids': [candidate['id'] + '/1'],
+                            'summary': f'Получен результат варианта {candidate["id"]}.',
                             'outcome_ids': []})
     return {'intro': 'Продолжаю план.', 'headline': 'Получены результаты', 'plans': [],
             'outcomes': [], 'rows': [], 'extras': [], 'removed': [], 'waiting': [],
@@ -384,7 +385,7 @@ def test_duplicate_is_one_observed_result_and_leaves_other_results_visible(runti
     distinct = {**match, 'id': '2/2'}
     row['results'].append(distinct)
     match.update(duplicate_of='1/1', same_outcome='Обе записи подтверждают одно измерение.')
-    value['daily_results'][1]['conclusions'][0]['result_id'] = '2/2'
+    value['daily_results'][1]['result_ids'] = ['2/2']
     activity.validate(value, inventory)
     for wrong_target in ('1', '2/1', 'foreign/1'):
         match['duplicate_of'] = wrong_target
@@ -411,7 +412,7 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     inventory = activity.collect(NOW, 'UTC'); value = document(inventory)
     previous = [{'id':f'prior-{i}', 'product':'Проверка', 'action':f'Бывший шаг {i}',
                  'result':'Ответ', 'deadline':'Вчера'} for i in range(5)]
-    editions = [{'event_id':'daily:2026-12-14', 'plans':previous}]
+    editions = [{'event_id':'daily:2026-12-14', 'plans':previous, 'body':'Previous edition'}]
     value['outcomes'] = [{'id':p['id'], 'status':'получилось', 'detail':'Проверка завершена.'} for p in previous]
     for i in range(5): value['daily_results'][i]['outcome_ids'] = [previous[i]['id']]
     value['plans'] = [{'product':'Следующая проверка', 'action':'Проверить иной вариант', 'result':'Сравнение', 'deadline':'Завтра'}]
@@ -422,12 +423,12 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
         outbound.remember_delivery(ledger.thread('portfolio'), event_id=editions[0]['event_id'],
                                    subject='Previous', body='Previous edition', kind='daily',
                                    now=NOW-timedelta(days=1), message_id='prior-gmail',
-                                   daily_edition={'plans':previous})
+                                   daily_edition={'plans':previous, 'body':editions[0]['body']})
     monkeypatch.setattr(thread_tick, 'MAIL_TO', 'user@example.test')
     monkeypatch.setattr(thread_tick, 'MAIL_SCRIPT', Path(__file__))
     monkeypatch.setattr(thread_tick, 'MAIL_PYTHON', Path(__file__))
-    monkeypatch.setattr(daily, 'previous_editions', lambda *args: copy.deepcopy(editions))
-    packet = {'plan':'Текущий план', 'snapshots':{}, 'threads':{}, 'daily_activity':inventory}
+    packet = {'plan':'Текущий план', 'snapshots':{}, 'threads':{}, 'daily_activity':inventory,
+              'regular_jobs':[{'title':'Копия кода', 'state':'unknown'}]}
     snapshots = []
 
     def collect_packet(moment, *, snapshot):
@@ -437,6 +438,10 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     def compose_after_replacement(*args, input, **kwargs):
         assert f'--snapshot "{snapshots[0]}" --source' in input
         (tasks[0] / 'findings.md').write_text('Сокращённая новая редакция.')
+        request = json.loads(input.split('Источник:\n', 1)[1])
+        ref = request['previous_editions'][0]['body_source']
+        text = activity.read_inventory_source(Path(ref['source']), ref['bytes'], ref['sha256'], snapshot=snapshots[0])
+        value['previous_edition_reads'] = [{'source':ref['source'], 'quote':text}]
         return subprocess.CompletedProcess([], 0, json.dumps(value), '')
 
     monkeypatch.setattr(daily, 'source_packet', collect_packet)
@@ -453,13 +458,15 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     validate_activity.assert_called_once()
     sender.assert_called_once()
     msg = BytesParser(policy=policy.default).parsebytes(sender.call_args.kwargs['raw_message'])
+    assert str(msg['Subject']).endswith(value['headline'])
+    assert 'вопросов' not in str(msg['Subject'])
     for kind in ('plain','html'):
         body = msg.get_body(preferencelist=(kind,)).get_content()
         assert 'За сутки:' in body and 'UTC' in body
         assert 'следующих шагов 1' in body
         assert 'новое' not in body
         for row in value['daily_results']:
-            assert body.count(row['conclusions'][0]['text']) == 1
+            assert body.count(row['summary']) == 1
     with outbound.Ledger() as ledger:
         actual = ledger.thread('portfolio')['daily_editions'][-1]
     assert len(actual['composition']['outcomes']) == 5
@@ -475,7 +482,7 @@ def test_no_actual_work_is_assessed_explicitly_and_cannot_be_fabricated_by_fresh
         value = document(inventory, disposition)
         activity.validate(value, inventory)
         value['daily_results'] = [{'direction': 'alpha', 'task_ids': ['1'], 'work': 'False',
-                                   'conclusions': [{'result_id': '1/1', 'text': 'False'}], 'outcome_ids': []}]
+                                   'result_ids': ['1/1'], 'summary': 'False', 'outcome_ids': []}]
         with pytest.raises(ValueError, match='подтверждённ'):
             activity.validate(value, inventory)
 
@@ -618,7 +625,7 @@ def test_current_closed_and_addressed_history_sources_survive_stale_roots(runtim
         activity.validate(value,inventory)
 
 
-def test_two_different_results_of_one_source_each_require_visible_coverage(runtime):
+def test_two_different_results_of_one_source_can_share_one_summary(runtime):
     task(runtime,1)
     inventory = activity.collect(NOW,'UTC');value = document(inventory)
     second = copy.deepcopy(value['activity_assessments'][0]['results'][0])
@@ -626,13 +633,17 @@ def test_two_different_results_of_one_source_each_require_visible_coverage(runti
     value['activity_assessments'][0]['results'].append(second)
     with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
         activity.validate(value,inventory)
-    conclusions = value['daily_results'][0]['conclusions']
-    conclusions.append({'result_id': '1/2', 'text': 'Другой отдельный вывод.'})
-    activity.validate(value,inventory)
-    del conclusions[1]['text']
-    with pytest.raises(ValueError, match='собственный видимый текст'):
+    row = value['daily_results'][0]
+    row['result_ids'].append('1/2')
+    row['summary'] = 'Оба варианта проверили на копии. Внедрение пока не подтверждено.'
+    daily.validate_composition(value, [], inventory)
+    assert daily.result_groups({**value, 'activity_directions': {'alpha': 'Работа'}}) == {
+        'Работа': [f"{row['work']}: {row['summary']}"]}
+    summary = row.pop('summary')
+    with pytest.raises(ValueError, match='Нужен краткий итог'):
         activity.validate(value, inventory)
-    conclusions[1] = {**conclusions[0], 'text': 'Другой отдельный вывод.'}
+    row['summary'] = summary
+    row['result_ids'][1] = '1/1'
     with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
         activity.validate(value,inventory)
 
@@ -693,21 +704,36 @@ def test_fresh_goal_source_probe_failure_refuses_without_a_quiet_inventory(runti
         activity.collect(NOW,'UTC')
 
 
-def test_edition_projection_keeps_full_bodies_promises_and_receipts_without_mutating_storage():
+def test_edition_projection_snapshots_full_bodies_without_mutating_storage(tmp_path):
     edition={'event_id':'old','at':NOW.isoformat(),'message_id':'receipt',
              'plans':[{'id':'promise'}], 'body':'Full plain','html':'Full HTML',
              'composition':{'plans':[{'id':'promise'}],'activity_assessments':[{'evidence':'я'*57000}],
                             'daily_results':[{'detail':'Distinct conclusion'}]}}
     original=copy.deepcopy(edition)
-    projected=daily.edition_context([edition])[0]
+    projected=daily.edition_context([edition], snapshot=tmp_path)[0]
     assert edition==original
-    assert projected['body']==edition['body'] and projected['html']==edition['html']
+    assert 'body' not in projected and 'html' not in projected
     assert projected['plans']==edition['plans'] and projected['message_id']=='receipt'
     ref=projected['composition_source']
     assert ref['source'].endswith('/0/composition')
     assert 'composition' not in projected
     assert ref['projection_sha256']==startup_context.reference(edition['composition'],'')['projection_sha256']
     assert ref['read_before_decision'] is False
+    reads = []
+    for field in ('body', 'html'):
+        ref = projected[field + '_source']
+        full = activity.read_inventory_source(Path(ref['source']), ref['bytes'], ref['sha256'], snapshot=tmp_path)
+        assert full == original[field]
+        reads.append({'source':ref['source'], 'quote':full})
+    daily.verify_edition_sources([projected], snapshot=tmp_path, reads=reads)
+    with pytest.raises(ValueError, match='одна цитата'):
+        daily.verify_edition_sources([projected], snapshot=tmp_path, reads=reads[:1])
+    with pytest.raises(ValueError, match='не совпадает'):
+        daily.verify_edition_sources([projected], snapshot=tmp_path, reads=[
+            {**reads[0], 'quote':'False quotation'}, reads[1]])
+    activity.snapshot_address(tmp_path, Path(ref['source']), ref['bytes'], ref['sha256']).write_bytes(b'changed')
+    with pytest.raises(activity.SourceUnavailable, match='снимок'):
+        daily.verify_edition_sources([projected], snapshot=tmp_path, reads=reads)
 
 
 def test_goal_journal_reads_recent_suffix_with_exact_byte_addresses(runtime, monkeypatch):

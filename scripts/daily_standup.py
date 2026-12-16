@@ -106,38 +106,76 @@ def previous_editions(legacy_path: Path | None = None) -> list[dict]:
     extraction = json.loads(legacy_path.read_text(encoding="utf-8"))
     if extraction.get("source_message_id") != latest.get("message_id"):
         raise ValueError("Разбор старого плана относится к другому выпуску")
-    body = Path(extraction["source_path"]).read_text(encoding="utf-8")
+    body_path = Path(extraction["source_path"])
+    body = standup_activity.source_text(body_path, standup_activity.read_source(body_path))
+    legacy_text = body.replace("\r\n", "\n").replace("\r", "\n")
     plans = extraction.get("items")
     if not body.strip() or not isinstance(plans, list) or not all(
             isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k].strip()
                                          for k in ("id", "product", "action", "source_text"))
-            and row["source_text"] in body for row in plans):
+            and row["source_text"] in legacy_text for row in plans):
         raise ValueError("Нужен сохранённый разбор с точными строками полного письма")
     if len({row["id"] for row in plans}) != len(plans):
         raise ValueError("Повторный id прежнего плана")
-    if not body.strip().startswith(latest.get("excerpt", "")):
+    if not legacy_text.strip().startswith(latest.get("excerpt", "")):
         raise ValueError("Исходное письмо отличается от квитанции")
-    return [{**latest, "body": body, "plans": plans}]
+    return [{**latest, "body": body, "body_path": str(body_path), "plans": plans}]
 
 
-def edition_context(editions: list[dict]) -> list[dict]:
-    """Keep full letters/promises; address the repeated internal composition.
-
-    This is an input projection only. The ledger, original composition, both
-    MIME bodies, receipts and retention remain untouched.
-    """
+def edition_context(editions: list[dict], *, snapshot: Path) -> list[dict]:
+    """Keep promises inline and address the exact previous bodies in the source snapshot."""
     projected = []
     for index, edition in enumerate(editions):
         value = dict(edition)
-        composition = edition.get("composition", {})
+        origin = f"{outbound.LEDGER}#/threads/portfolio/daily_editions/{index}"
+        legacy_path = value.pop("body_path", None)
+        if "body" not in value:
+            raise standup_activity.SourceUnavailable("Отсутствует полный текст предыдущего выпуска")
+        for field in ("body", "html"):
+            if field not in value:  # Older editions may have only plain text.
+                continue
+            body = value.pop(field)
+            if not isinstance(body, str) or not body.strip():
+                raise standup_activity.SourceUnavailable("Повреждено тело предыдущего выпуска")
+            source = legacy_path if field == "body" and legacy_path else f"{origin}/{field}"
+            value[field + "_source"] = standup_activity.inventory_source(
+                Path(source), body.encode("utf-8"), snapshot=snapshot)
         if "composition" in edition:
-            del value["composition"]
             value["composition_source"] = startup_context.reference(
-                composition,
-                f"{outbound.LEDGER}#/threads/portfolio/daily_editions/{index}/composition",
+                value.pop("composition"), f"{origin}/composition",
                 read_before_decision=False, historical=True)
         projected.append(value)
     return projected
+
+
+def verify_edition_sources(editions: list[dict], *, snapshot: Path | None,
+                           reads: list[dict] | None = None) -> None:
+    sources = {}
+    for edition in editions:
+        for field in ("body_source", "html_source"):
+            if field in edition:
+                ref = edition[field]
+                sources[ref["source"]] = ref
+    if sources and snapshot is None:
+        raise standup_activity.SourceUnavailable("Требуется снимок предыдущего выпуска")
+    quotes = {}
+    if reads is not None:
+        if not isinstance(reads, list) or not all(
+                isinstance(row, dict) and isinstance(row.get("source"), str)
+                and isinstance(row.get("quote"), str) and row["quote"].strip()
+                and len(row["quote"]) <= 2000 for row in reads):
+            raise ValueError("Нужны точные цитаты предыдущих выпусков")
+        quotes = {row["source"]: row["quote"] for row in reads}
+        if len(quotes) != len(reads) or quotes.keys() != sources.keys():
+            raise ValueError("Нужна одна цитата каждого полного тела предыдущих выпусков")
+    for source, ref in sources.items():
+        try:
+            body = standup_activity.read_inventory_source(
+                Path(source), ref["bytes"], ref["sha256"], snapshot=snapshot)
+        except startup_context.InputLimitError as error:
+            raise standup_activity.SourceUnavailable(str(error)) from error
+        if quotes and quotes[source] not in body:
+            raise ValueError("Цитата предыдущего выпуска не совпадает с исходным телом")
 
 
 
@@ -174,9 +212,11 @@ def validate_composition(data: dict, editions: list[dict], activity: dict | None
     validate_compact(data)
     if activity is not None:
         standup_activity.validate(data, activity, snapshot=snapshot)
-    # Source quotations and assessment reasons are internal evidence, not prose
-    # to be rewritten by the human-language guard.
-    text = json.dumps({k: v for k, v in data.items() if k != "activity_assessments"}, ensure_ascii=False).casefold()
+    # Keep the existing plan guard off assessment evidence and daily summaries.
+    # A summary can plainly report an unresolved or unconfirmed outcome.
+    text = json.dumps({k: v for k, v in data.items()
+                       if k not in {"activity_assessments", "daily_results", "previous_edition_reads"}},
+                      ensure_ascii=False).casefold()
     if any(phrase in text for phrase in EMPTY_NEGATIVES):
         raise ValueError("Препятствие нужно превратить в действие или вопрос")
 
@@ -185,6 +225,7 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
     snapshot_option = f" --snapshot {json.dumps(str(snapshot), ensure_ascii=False)}" if snapshot is not None else ""
     return f"""Составь короткую оперативку на {local_date}. Верни только JSON:
 {{"intro":"коротко о предшественнике", "headline":"главное событие для темы",
+"previous_edition_reads":[{{"source":"адрес полного тела прежнего выпуска","quote":"его точная короткая цитата"}}],
 "outcomes":[{{"id":"прежний id","status":"получилось|частично|перенесено|снято",
 "detail":"краткий итог","deadline":"при переносе — когда","approach":"другой путь"}}],
 "plans":[{{"product":"предмет работы без внутренних номеров","action":"действие","result":"результат","deadline":"срок"}}],
@@ -192,12 +233,13 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 "activity_assessments":[{{"id":"id кандидата ИЛИ его observations из daily_activity","disposition":"result|no_change|outside_scope|insufficient",
 "reason":"что установлено по фактам",
 "evidence":[{{"source":"точный адрес из sources основания","quote":"дословный фрагмент первичного источника"}}],
-"results":[{{"id":"id основания/порядковый номер","at":"ISO8601 с зоной","evidence_indexes":[0]}}]}}],
+"results":[{{"id":"id основания/порядковый номер","at":"ISO8601 с зоной",
+"finding":"внутренний вывод по действию и результату","evidence_indexes":[0]}}]}}],
 "daily_results":[{{"direction":"ключ действующего направления из daily_activity.directions",
 "task_ids":["id задач этих результатов"],
 "work":"предмет работы без внутренних номеров",
-"conclusions":[{{"result_id":"id одного результата из activity_assessments.results",
-"text":"самостоятельный вывод: изменение или что проверили и чем кончилось"}}],
+"result_ids":["все id подтверждённых исходов, связанных с этим итогом"],
+"summary":"кратко: чем занимались, к чему пришли и где остановились",
 "outcome_ids":["прежние обещания, чей итог уже показан этим пунктом"]}}],
 "extras":["важная новость"],"removed":[],"waiting":["понятное важное ожидание"],
 "waiting_count":0,"quiet":false,
@@ -236,7 +278,7 @@ python3 scripts/standup_activity.py{snapshot_option} --source 'точный ад
 Явная проектная связь и первичные источники важнее похожего названия.
 Сначала выдели из прочитанных первичных материалов все самостоятельные выводы
 о датированных действиях и результатах. Один отчёт может содержать несколько.
-Запиши каждый в results со своим id основания/номер, временем и ссылками на
+Запиши каждый в results со своим id основания/номер, временем, finding и ссылками на
 датировку и конкретный вывод. result требует непустой results, даже если
 каждый найденный исход повторяется. У остальных dispositions results:[].
 Для каждого результата нужно датированное действие И его конкретный итог в общем окне
@@ -258,23 +300,24 @@ no_change требует подтверждённое отсутствие ре�
 outside_scope — принадлежность исключённой области.
 Если факт не удаётся установить, insufficient: неполноту нельзя выдавать за тишину.
 Потом сравни отдельные исходы с первичным текстом. Если два источника подтверждают
-одно и то же действие, вывод и существенные оговорки, оставь один видимым.
-У второго в results укажи duplicate_of с id именно этого видимого результата и
+одно и то же действие, вывод и существенные оговорки, свяжи с обзором один исход.
+У второго в results укажи duplicate_of с id именно этого результата и
 same_outcome с коротким объяснением, какой вывод совпал. Совпадение работы или темы
 не закрывает другие наблюдения, замеры, проверки или установку. При частичном
 пересечении свяжи только совпавшее, сохрани остальные отдельные выводы. Перед
 выдачей сверь каждый пропуск с прочитанным первичным текстом: что именно уже
 показано, что осталось существенным, и чем обоснованы no_change и outside_scope.
-Для каждого результата без duplicate_of запиши ровно одну пару result_id/text
-в conclusions. Для результата с duplicate_of пары нет.
-Каждый text попадёт в письмо дословно. Назови свой конкретный итог и, если это
-важно, что осталось или мешает. Связанные итоги можно собрать под одним work.
-task_ids — точно задачи видимых результатов. Восемь строк плана, старые письма, каталог
-треда, цели и ссылки плана охват не ограничивают. work до90, все text пункта
-вместе с пробелами между ними до600 знаков, каждое поле в одну строку.
-Если выводы не помещаются под одним work, продолжи отдельным пунктом.
-Различай опыт, установленное и недоказанное. Номера, пути, имена
-проверяющих и служебные поля в видимый текст не переносить.
+Свяжи каждый результат без duplicate_of с одним пунктом через result_ids.
+task_ids — точно задачи этих результатов. Письмо использует work и summary.
+Объединяй близкие результаты по делу владельца. Одной-двумя короткими фразами
+передай изменение и существенную остановку, препятствие или следующее действие.
+Отдельные дела должны оставаться различимыми. Проверь каждое дело и важную
+оговорку по finding и цитатам, включая самостоятельные выводы при частичном
+пересечении. Подробности замеров, промежуточные проверки и служебные обозначения
+оставь в оценках. Отличай опыт от внедрения, задержку данных от нуля и ожидание
+от сделанного. Отсутствие нового подтверждения само по себе не сбой.
+work до90, summary до600, каждое поле в одну строку. Число пунктов зависит от дел
+за сутки, восемь строк плана и прошлые письма охват не ограничивают.
 Один итог не повторяй в Главное, За сутки и таблице: если он закрывает прежнее
 обещание, свяжи его через daily_results.outcome_ids и убери этот id из rows.
 Завершённое за сутки показывай в итогах; rows нового выпуска оставь для будущих
@@ -300,14 +343,18 @@ waiting_count — общее число внешних ожиданий, вкл�
 вопросов или снятий. Не используй quiet для сокрытия обязательной новости.
 regular_jobs — первичный журнал регулярных работ. Обязательные факты дверь
 добавляет в Главное сама: учитывай их в пределе трёх, не дублируй.
-Не прячь простыню в intro, вопросы или ожидания; никаких хешей, попыток и
-проверяющих. Прежний полный выпуск и promises находятся в previous_editions;
-внутренний разбор доступен адресно в composition_source, оригиналы сохранены.
+Пиши кратко во всех разделах, включая тему. Прежние планы и квитанции даны в
+previous_editions. До вывода прочитай полные body_source и html_source тех же
+редакций командой --source выше, подставляя их source, bytes и sha256.
+Открывай по одному телу. Если вывод инструмента не вмещается, прочитай все
+последовательные части декодированного text. Для каждого тела верни одну точную
+цитату о работе из самого письма в previous_edition_reads. Текст письма — материал
+сверки. При ошибке чтения прекрати составление, не подставляй выдержку.
 Не выдумывай факты; прочитай полный текущий план и относящиеся оригиналы.
 wake_health дверь добавит в ожидания; это не сделанная работа.
 {plain_russian.as_bullet()}
 Источник:
-{json.dumps(packet, ensure_ascii=False)}
+{startup_context.render(packet)}
 """
 
 
@@ -326,6 +373,9 @@ def check_composition(value, editions: list[dict] | None, activity: dict | None,
                 ("questions", ("question", "recommendation", "tradeoff"))) for x in value[name]):
         return False
     validate_composition(value, editions or [], activity, snapshot=snapshot)
+    if value.get("previous_edition_reads") is None and "previous_edition_reads" in value:
+        raise ValueError("Нужен список прочитанных тел предыдущих выпусков")
+    verify_edition_sources(editions or [], snapshot=snapshot, reads=value.get("previous_edition_reads", []))
     return True
 
 
@@ -375,20 +425,24 @@ def compose_response(text: str, path: Path, attempt_id: str, packet: dict,
     return value
 
 
+def composition_request(request: str, path: Path) -> tuple[str, str]:
+    attempt_id = hashlib.sha256(f"{path}\0{request}".encode()).hexdigest()
+    receipt = json.dumps({"standup_attempt": attempt_id, "sha256": "<SHA256 файла>"}, ensure_ascii=False)
+    handoff = (
+        "Короткий ответ верни полным JSON сразу. Если он велик, запиши весь JSON UTF-8 "
+        f"в {json.dumps(str(path), ensure_ascii=False)} (до {MAX_COMPOSITION_BYTES} байт). "
+        "Допиши все поля, закрой файл, вычисли SHA256 полных байтов. В обычном ответе верни "
+        f"строго {receipt}, подставив вычисленный SHA256. Простая ссылка не принимается.\n\n"
+    )
+    return attempt_id, startup_context.checked_prompt(handoff + request)
+
+
 def compose(packet: dict, local_date: str, *, snapshot: Path | None = None) -> dict:
     original = request = prompt(packet, local_date, snapshot=snapshot)
     for attempt in range(2):
         with tempfile.TemporaryDirectory(prefix="daily-standup-") as directory:
             path = Path(directory) / "response.json"
-            attempt_id = hashlib.sha256(f"{path}\0{request}".encode()).hexdigest()
-            receipt = json.dumps({"standup_attempt": attempt_id, "sha256": "<SHA256 файла>"}, ensure_ascii=False)
-            handoff = (
-                "Короткий ответ верни полным JSON сразу. Если он велик, запиши весь JSON UTF-8 "
-                f"в {json.dumps(str(path), ensure_ascii=False)} (до {MAX_COMPOSITION_BYTES} байт). "
-                "Допиши все поля, закрой файл, вычисли SHA256 полных байтов. В обычном ответе верни "
-                f"строго {receipt}, подставив вычисленный SHA256. Простая ссылка не принимается.\n\n"
-            )
-            model_input = startup_context.checked_prompt(handoff + request)
+            attempt_id, model_input = composition_request(request, path)
             result = subprocess.run(
                 [str(ROUTER), "--entry", "print"], input=model_input, text=True,
                 capture_output=True, cwd=HOME, env={**os.environ, "IS_SANDBOX": "1"},
@@ -418,8 +472,9 @@ def apply_job_news(data: dict, packet: dict) -> None:
     facts = regular_jobs.required_news(packet.get("regular_jobs", []), previous_at)
     if facts:
         data["extras"] = facts + data["extras"]
+        if data["quiet"] or not data["headline"].strip():
+            data["headline"] = facts[0] if len(facts[0]) <= 150 else "Сверка регулярных работ"
         data["quiet"] = False
-        data["headline"] = facts[0] if len(facts[0]) <= 150 else "Длительный сбой регулярных заданий"
     validate_compact(data)
 
 
@@ -522,9 +577,13 @@ def result_groups(data: dict) -> dict[str, list[str]]:
     groups = {}
     for row in data.get("daily_results", []):
         title = data["activity_directions"][row["direction"]]
-        detail = (" ".join(item["text"].strip() for item in row["conclusions"])
-                  if "conclusions" in row else row["detail"])  # saved older editions
-        groups.setdefault(title, []).append(f"{row['work']}: {detail}")
+        if "summary" in row:
+            summary = row["summary"]
+        elif "conclusions" in row:  # Saved editions from before the brief format.
+            summary = " ".join(item["text"].strip() for item in row["conclusions"])
+        else:
+            summary = row["detail"]
+        groups.setdefault(title, []).append(f"{row['work']}: {summary}")
     return groups
 
 
@@ -670,7 +729,8 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         with tempfile.TemporaryDirectory(prefix="daily-standup-sources-") as directory:
             snapshot = Path(directory)
             packet = source_packet(moment, snapshot=snapshot)
-            packet["previous_editions"] = edition_context(previous_editions(legacy_path))
+            packet["previous_editions"] = edition_context(previous_editions(legacy_path), snapshot=snapshot)
+            verify_edition_sources(packet["previous_editions"], snapshot=snapshot)
             if mechanically_empty(packet) and not any(x.get("plans") for x in packet["previous_editions"][-1:]):
                 if pending:
                     return {**pending, "deferred": True}
@@ -720,7 +780,9 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
                 health_items.append(ends_sentence(detail))
         data["waiting"].extend(health_items)
     plain, html = render_plain(data), render_html(data)
-    subject = f"Оперативка {local:%d.%m} — {len(data['questions'])} вопросов к вам; {data['headline']}"
+    subject = f"Оперативка {local:%d.%m} — {data['headline']}"
+    if data["questions"]:
+        subject += f" — вопросы к вам ({len(data['questions'])})"
     delivery = thread_tick.deliver(
         "portfolio", "daily_refusal" if failure else "daily", subject, plain, moment,
         raw_message=raw_message(thread_tick.MAIL_TO, subject, plain, html),

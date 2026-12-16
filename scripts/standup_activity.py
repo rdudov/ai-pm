@@ -72,7 +72,12 @@ def snapshot_address(snapshot: Path, path: Path, size: int, sha256: str) -> Path
 
 
 def source(path: Path, *, quote: str | None = None, snapshot: Path | None = None) -> dict:
-    raw = read_source(path)
+    return inventory_source(path, read_source(path), quote=quote, snapshot=snapshot)
+
+
+def inventory_source(path: Path, raw: bytes, *, snapshot: Path | None, quote: str | None = None) -> dict:
+    if len(raw) > MAX_SOURCE_BYTES:
+        raise startup_context.InputLimitError(f"Источник суток превышает предел чтения: {path}")
     text = source_text(path, raw)
     if quote is not None and quote not in text:
         raise ValueError(f"Цитата отсутствует в источнике {path}")
@@ -623,7 +628,7 @@ def validate_citations(citations: list[dict], unit: dict, *, snapshot: Path | No
 
 
 def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> None:
-    """Check identities, dated citations and visible coverage; never infer meaning."""
+    """Check identities and citations from each assessment to the brief report."""
     candidates = assessment_units(inventory)
     decisions = data.get("activity_assessments")
     results = data.get("daily_results")
@@ -661,6 +666,9 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
             seen_results.add(identity)
             if not start < instant(result["at"]) <= end:
                 raise ValueError("Действие вне общего окна суток")
+            finding = result.get("finding")
+            if not isinstance(finding, str) or not finding.strip():
+                raise ValueError("Каждый результат требует внутренний вывод по источникам")
             indexes = result.get("evidence_indexes")
             if ("evidence" in result or not isinstance(indexes, list) or not indexes
                     or any(type(index) is not int or not 0 <= index < len(citations) for index in indexes)
@@ -681,35 +689,31 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
                 validate_gmail_delivery(result, evidence, Path(unit["root"]))
     if any(key not in result_tasks for key in duplicates):
         raise ValueError("Повтор требует ссылку на отдельный видимый результат этой выборки")
-    visible = []
+    reported = []
     for row in results:
         if row.get("direction") not in inventory["directions"]:
             raise ValueError("Итог относится к исключённому или чужому направлению")
         if not isinstance(row.get("task_ids"), list) or not row["task_ids"]:
             raise ValueError("Итог суток требует подтверждённые работы")
-        conclusions = row.get("conclusions")
-        if "detail" in row or "result_ids" in row or not isinstance(conclusions, list) or not conclusions:
-            raise ValueError("Итог суток требует отдельный видимый вывод для каждого результата")
-        if not all(isinstance(item, dict) and item.keys() == {"result_id", "text"}
-                   and isinstance(item["result_id"], str)
-                   and isinstance(item["text"], str) and item["text"].strip()
-                   and len(item["text"].splitlines()) == 1 for item in conclusions):
-            raise ValueError("Каждый вывод требует id результата и собственный видимый текст")
-        identities = [item["result_id"] for item in conclusions]
+        identities = row.get("result_ids")
+        if ("detail" in row or "conclusions" in row or not isinstance(identities, list)
+                or not identities or not all(isinstance(identity, str) for identity in identities)):
+            raise ValueError("Краткий итог требует явные ссылки на результаты")
         if (any(identity not in result_tasks for identity in identities)
                 or sorted(row["task_ids"]) != sorted({result_tasks[identity] for identity in identities})):
-            raise ValueError("Видимые результаты ссылаются на чужие или неподтверждённые работы")
+            raise ValueError("Итог ссылается на чужие или неподтверждённые работы")
         work = row.get("work")
         if not isinstance(work, str) or not work.strip() or len(work) > 90 or len(work.splitlines()) != 1:
             raise ValueError("Итог суток требует короткое поле work до 90 знаков")
-        parts = [item["text"].strip() for item in conclusions]
-        if len(set(parts)) != len(parts) or len(" ".join(parts)) > 600:
-            raise ValueError("Итог суток требует разные самостоятельные выводы до 600 знаков вместе")
+        summary = row.get("summary")
+        if (not isinstance(summary, str) or not summary.strip()
+                or len(summary) > 600 or len(summary.splitlines()) != 1):
+            raise ValueError("Нужен краткий итог суток в одной строке до 600 знаков")
         if not isinstance(row.get("outcome_ids"), list):
             raise ValueError("Итог суток требует явную связь с прежними обещаниями")
-        visible.extend(identities)
-    if sorted(visible) != sorted(result_tasks):
-        raise ValueError("Каждый подтверждённый результат суток должен быть виден ровно один раз")
+        reported.extend(identities)
+    if sorted(reported) != sorted(result_tasks):
+        raise ValueError("Каждый подтверждённый результат суток должен быть связан с итогом ровно один раз")
     if result_tasks and data.get("quiet"):
         raise ValueError("Тихий день скрывает подтверждённые результаты")
 
