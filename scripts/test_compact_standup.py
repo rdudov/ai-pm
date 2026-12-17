@@ -77,6 +77,18 @@ class CompactContract(unittest.TestCase):
             bad = copy.deepcopy(value); bad['rows'][0]['outcome_ids'] = ids
             with self.assertRaises(ValueError): daily.validate_composition(bad, [dict(plans=previous)])
 
+    def test_plan_deadlines_are_displayed_as_of_the_same_collection_window(self):
+        value = copy.deepcopy(SAMPLE)
+        value["activity_window"] = {"end": NOW.isoformat(), "timezone": "Europe/Amsterdam"}
+        value["plans"][0]["deadline"] = "18:10 CET"
+        value["plans"].append(dict(product="Вторая работа", action="Сверить", result="Итог", deadline="19:00 CET"))
+        value["rows"].append(dict(work="Вторая работа", outcome_ids=[], plan_indexes=[1]))
+        for body in (daily.render_plain(value), daily.render_html(value)):
+            self.assertEqual(body.count("План и сроки на момент сбора 15.11 в 18:00 CET."), 1)
+            self.assertIn("18:10 CET", body)
+            self.assertIn("19:00 CET", body)
+        self.assertEqual([row["deadline"] for row in value["plans"]], ["18:10 CET", "19:00 CET"])
+
     def test_quiet_keeps_structured_plan_and_transfer_and_refuses_events(self):
         value = copy.deepcopy(SAMPLE)
         value.update(quiet=True, questions=[], extras=[], waiting=[], outcomes=[dict(id='old', status='перенесено',
