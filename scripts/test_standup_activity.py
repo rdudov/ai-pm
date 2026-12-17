@@ -592,9 +592,53 @@ def test_manual_product_check_without_run_receipt_or_root_touch_is_candidate(run
     assert not value['rows']
 
 
+def test_direct_evidence_decisions_respect_window_and_exact_address(runtime):
+    directory = task(runtime, 1, NOW - timedelta(days=20))
+
+    def put(name, at, **extra):
+        path = directory / "evidence" / name / "decision.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"at": at.isoformat(), "owner": "Product owner",
+                                    "reason": "Checked restoration.", **extra}))
+        return path
+
+    primary = put("restoration", NOW, task=1)
+    put("before", NOW - timedelta(days=1, seconds=1))
+    put("left-edge", NOW - timedelta(days=1))
+    put("future", NOW + timedelta(seconds=1))
+    put("foreign-copy", NOW, task=2)
+    put("archive/nested", NOW)
+    put("test-runtime", NOW)
+    put("fixture", NOW, owner=None)
+    (primary.parent / "raw.json").write_bytes(b"\xff")
+    stale = (NOW - timedelta(days=20)).timestamp()
+    os.utime(primary.parent, (stale, stale))
+    os.utime(primary.parent.parent, (stale, stale))
+
+    inventory = activity.collect(NOW, "UTC")
+    units = activity.assessment_units(inventory)
+    direct = [unit for unit in units.values() if "primary_source" in unit]
+    assert [unit["primary_source"] for unit in direct] == [str(primary)]
+    assert direct[0]["required_sources"] == [str(primary)]
+    no_change = document(inventory, "no_change")
+    no_change["quiet"] = True
+    activity.validate(no_change, inventory)
+    with pytest.raises(ValueError, match="Каждый кандидат"):
+        no_change["activity_assessments"].pop()
+        activity.validate(no_change, inventory)
+
+    primary.write_bytes(b"\xff")
+    with pytest.raises(startup_context.InputLimitError, match="decision.json"):
+        activity.collect(NOW, "UTC")
+
+
+
 def test_goal_and_receipt_share_one_primary_assessment_with_all_checkpoints(runtime):
     directory = task(runtime, 1, NOW-timedelta(days=20))
-    proof = directory/'checked.json'; proof.write_text('{"result":"checked"}')
+    proof = directory / "evidence" / "check" / "decision.json"
+    proof.parent.mkdir(parents=True)
+    proof.write_text(json.dumps({"at": NOW.isoformat(), "owner": "Product owner",
+                                 "reason": "Restoration verified."}))
     goal_root = product_goal.root(); goal_root.mkdir()
     (goal_root/'01.json').write_text(json.dumps({'id':'01','thread':'alpha','main_task':1,
         'waiting':{'at':NOW.isoformat(),'src':str(proof)}}))

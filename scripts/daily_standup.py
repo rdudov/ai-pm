@@ -253,8 +253,10 @@ daily_activity перечисляет кандидатов. Для каждог�
 продакта заданы как directory/files. Читай проверки, установку и доставку, в том числе
 без прогона и квитанции task_news. Свежесть даёт повод читать.
 Дай по одной оценке кандидату и каждому observations.id. Это действующие и закрытые цели,
-датированные события их журнала и квитанции проверки, установки и доставки. В checks
-указаны время и checkpoint; общий первичный адрес цели и квитанции объединён.
+датированные события их журнала, прямые решения проверок и квитанции проверки,
+установки и доставки. В checks указаны время и checkpoint. Один первичный адрес
+оценивается один раз. В решении проверки отдельно установи дату действия и вывод.
+Дата записи решения сама по себе не датирует более раннее действие.
 sources и primary_source — id в source_catalog, адрес directory/name.
 Открывай зафиксированные байты описи:
 python3 scripts/standup_activity.py{snapshot_option} --source 'точный адрес' BYTES SHA256
@@ -324,7 +326,10 @@ same_outcome с коротким объяснением, какой вывод �
 task_ids — точно задачи этих результатов. В «Вчера» этой строки показывается summary.
 Собирай строку по делу владельца. Разные дела одной задачи могут получить разные
 строки, общий результат нескольких задач — одну. Коротко укажи изменение и существенную
-остановку или препятствие. Проверь каждое дело и важную оговорку по finding и цитатам,
+остановку или препятствие. Когда несколько этапов относятся к одному делу, оставь
+одну краткую строку с тем, на чём оно остановилось. Если ход дела менялся внутри
+окна, привяжи промежуточный итог ко времени, чтобы он не звучал как состояние сейчас.
+Проверь каждое дело и важную оговорку по finding и цитатам,
 включая самостоятельные выводы при частичном пересечении. Подробности оставь в оценках.
 Отличай опыт от внедрения, задержку данных от нуля и ожидание от сделанного.
 Сопоставь работу с прежним обещанием и реальным следующим шагом по смыслу. Дай их
@@ -603,6 +608,14 @@ def waiting_items(data: dict) -> list[str]:
     return ([value] if value else []) if isinstance(value, str) else value
 
 
+def plan_snapshot_line(data: dict) -> str:
+    window = data.get("activity_window")
+    if window and data["plans"]:
+        collected = standup_activity.instant(window["end"]).astimezone(ZoneInfo(window["timezone"]))
+        return f"План и сроки на момент сбора {collected:%d.%m в %H:%M %Z}."
+    return ""
+
+
 def render_plain(data: dict) -> str:
     waiting = waiting_items(data)
     waits = ["", "Ждём событий"] + [f"- {x}" for x in waiting] if waiting else []
@@ -619,7 +632,10 @@ def render_plain(data: dict) -> str:
         parts += ["", "Главное"] + [f"- {x}" for x in data['extras']]
     rows = table_rows(data)
     if rows:
-        parts += ["", "В работе", "Работа | Вчера | Сегодня → результат | Срок"]
+        parts += ["", "В работе"]
+        if snapshot_line := plan_snapshot_line(data):
+            parts.append(snapshot_line)
+        parts.append("Работа | Вчера | Сегодня → результат | Срок")
         parts += [' | '.join(row) for row in rows]
     parts += waits
     if removed_rows(data):
@@ -645,7 +661,10 @@ def render_html(data: dict) -> str:
             content += '<h2>Главное</h2><ul>' + ''.join(f'<li>{escape(x)}</li>' for x in data['extras']) + '</ul>'
         rows = table_rows(data)
         if rows:
-            content += '<h2>В работе</h2><table><thead><tr>' + ''.join(
+            content += '<h2>В работе</h2>'
+            if snapshot_line := plan_snapshot_line(data):
+                content += f'<p>{escape(snapshot_line)}</p>'
+            content += '<table><thead><tr>' + ''.join(
                 f'<th>{x}</th>' for x in ('Работа', 'Вчера', 'Сегодня → результат', 'Срок')) + '</tr></thead><tbody>'
             content += ''.join('<tr>' + ''.join(f'<td>{escape(cell)}</td>' for cell in row) + '</tr>' for row in rows)
             content += '</tbody></table>'

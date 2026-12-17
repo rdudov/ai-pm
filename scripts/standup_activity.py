@@ -23,7 +23,7 @@ import startup_context
 
 # Current primary reports only. Never recurse through evidence, repository
 # copies, archives or child transcripts. Other primary proof is reached through
-# a product checkpoint receipt or addressable product records, not a filename guess.
+# fixed product record addresses, goal links and checkpoint receipts.
 REPORTS = ("task.md", "findings.md", "verification.md", "sources.md", "trace.md",
            "status.json", "progress.json", "review-findings.json")
 # Paths of the public facts owner's append-only streams; only stat them here.
@@ -383,23 +383,65 @@ def compact_sources(inventory: dict) -> None:
         [{**ref, "id": ids[path]} for path, ref in refs.items()]) if refs else {}
 
 
+def proof_observation(units: list[dict], task_id: str, proof: dict) -> dict:
+    """Use one assessment for the same primary address in a task."""
+    address = proof["source"]
+    unit = next((item for item in units if item.get("primary_source") == address), None)
+    if unit is None:
+        unit = {"id": task_id + ":" + hashlib.sha256(address.encode()).hexdigest()[:16],
+                "primary_source": address, "sources": [proof]}
+        units.append(unit)
+    elif proof not in unit["sources"]:
+        unit["sources"].append(proof)  # compact_sources rejects conflicting bytes
+    return unit
+
+
 def receipt_observations(observations: dict, receipts: dict) -> None:
-    """Merge checkpoint proofs into the same address-owned assessment set."""
     for key, checks in receipts.items():
         units = observations.setdefault(key, [])
         for check in checks:
-            proof = check["proof"]
-            address = proof["source"]
-            unit = next((item for item in units if item.get("primary_source") == address), None)
-            if unit is None:
-                unit = {"id": key + ":" + hashlib.sha256(address.encode()).hexdigest()[:16],
-                        "primary_source": address, "sources": [proof]}
-                units.append(unit)
-            if proof not in unit["sources"]:
-                unit["sources"].append(proof)  # compact_sources rejects conflicting bytes
+            unit = proof_observation(units, key, check["proof"])
             receipt = {field: check[field] for field in ("at", "checkpoint", "direction")}
             if receipt not in unit.setdefault("checks", []):
                 unit["checks"].append(receipt)
+
+
+def evidence_decisions(directory: Path, task_id: str, start: datetime, end: datetime,
+                       *, snapshot: Path | None) -> list[dict]:
+    """Read the fixed decision address in immediate evidence packages."""
+    evidence = directory / "evidence"
+    if evidence.is_symlink():
+        return []
+    try:
+        children = list(evidence.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    proofs = []
+    for child in sorted(children):
+        if child.name in {"test-runtime", "source", ".runner", ".git"} or child.is_symlink() or not child.is_dir():
+            continue
+        path = child / "decision.json"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if info.st_mtime <= start.timestamp():
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise startup_context.InputLimitError(f"Решение проверки требует обычный файл: {path}")
+        raw = read_source(path)
+        try:
+            record = json.loads(source_text(path, raw))
+            if not isinstance(record, dict) or not all(
+                    isinstance(record.get(field), str) for field in ("at", "owner", "reason")):
+                continue
+            if (not record["owner"].strip() or str(record.get("task", task_id)) != task_id
+                    or not start < instant(record["at"]) <= end):
+                continue
+        except ValueError as error:
+            raise startup_context.InputLimitError(f"Не прочитано решение проверки {path}: {error}") from error
+        proofs.append(inventory_source(path, raw, snapshot=snapshot))
+    return proofs
 
 
 def installation_copy(directory: Path) -> bool:
@@ -568,11 +610,14 @@ def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | N
     for key, (task, directory) in tasks.items():
         paths = [directory / name for name in REPORTS if (directory / name).exists()]
         product_records = manual_records(directory, start)
+        units = observations.get(key, [])
+        for proof in evidence_decisions(directory, key, start, end, snapshot=snapshot):
+            proof_observation(units, key, proof)
         # Candidate freshness is deliberately broader than an action's date.
         # A concurrent/future write cannot hide an earlier action in its body.
         probes = paths + [directory / name for name in FACT_PATHS if (directory / name).exists()]
         fresh = any(path.stat().st_mtime > start.timestamp() for path in probes)
-        if not fresh and key not in receipts and not product_records and key not in observations:
+        if not fresh and not product_records and not units:
             continue
         originals = {str(path): source(path, snapshot=snapshot) for path in paths}
         if str(directory / "task.md") not in originals:
@@ -581,7 +626,7 @@ def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | N
         candidates.append({"id": key, "title": task["title"], "projects": task.get("projects", []),
                            "sources": list(originals.values()), "events": events,
                            "product_records": manual_record_manifest(product_records),
-                           "observations": observations.get(key, [])})
+                           "observations": units})
     result = {"window": {"start": start.isoformat(), "end": end.isoformat(),
                          "timezone": zone, "interval": "(start,end]"},
               "directions": {name: {field: value.get(field, []) for field in
