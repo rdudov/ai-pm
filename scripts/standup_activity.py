@@ -594,7 +594,8 @@ def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | N
     return result
 
 
-def validate_citations(citations: list[dict], unit: dict, *, snapshot: Path | None) -> None:
+def validate_citations(citations: list[dict], unit: dict, *, snapshot: Path | None,
+                       interval_paths: set[str]) -> dict[str, dict]:
     by_path = {}
     for citation in citations:
         path, quote = citation["source"], citation["quote"]
@@ -604,7 +605,13 @@ def validate_citations(citations: list[dict], unit: dict, *, snapshot: Path | No
     if not set(unit["required_sources"]).issubset(by_path):
         raise ValueError("Оценка требует чтение и цитаты полных findings/verification и первичных оснований")
 
+    if interval_paths:
+        manual_paths = {str(Path(group["directory"]) / name)
+                        for group in unit.get("product_records", []) for name in group["files"]}
+        if not interval_paths <= manual_paths:
+            raise ValueError("Интервал требует адресную справку из product_records этой задачи")
     originals = {item["source"]: item for item in unit["sources"]}
+    intervals = {}
     for path, items in by_path.items():
         if path in originals:
             ref = originals[path]
@@ -625,6 +632,53 @@ def validate_citations(citations: list[dict], unit: dict, *, snapshot: Path | No
             body = source_text(resolved, raw)
         if any(item["quote"] not in body for item in items):
             raise ValueError(f"Цитата отсутствует в байтах описи суток: {path}")
+        if path in interval_paths:
+            record = json.loads(body)
+            if not isinstance(record, dict) or str(record.get("task")) != unit["task_id"]:
+                raise ValueError("Справка об интервале относится к другой задаче")
+            intervals[path] = record
+    return intervals
+
+
+def validate_interval(record: dict, bounds: dict, evidence: list[dict], unit: dict,
+                      start: datetime, end: datetime) -> None:
+    for field, citation in bounds.items():
+        value = record.get(field)
+        if not isinstance(value, str) or not value.strip() or value not in citation["quote"]:
+            raise ValueError("Справка требует точные цитаты обеих границ и вывода")
+    if not start < instant(record["after_or_at"]) < instant(record["by"]) <= end:
+        raise ValueError("Интервал действия должен целиком входить в окно суток")
+
+    hashes = {citation["source"]: citation.get("sha256") for citation in evidence}
+    for reference in unit["sources"]:
+        if reference["source"] in hashes:
+            hashes[reference["source"]] = reference["sha256"]
+    path = bounds["result"]["source"]
+    sources = record.get("sources")
+    if not isinstance(sources, list) or not any(
+        isinstance(ref, dict) and isinstance(ref.get("source"), str)
+        and ref["source"] != path and isinstance(ref.get("sha256"), str)
+        and hashes.get(ref["source"]) == ref["sha256"]
+        for ref in sources
+    ):
+        raise ValueError("Интервал требует цитату первичного отчёта, связанного со справкой по SHA256")
+
+
+def interval_citations(result: dict, citations: list[dict]) -> tuple[str, dict]:
+    roles = result["interval"]
+    indexes = result.get("evidence_indexes")
+    if ("at" in result or "gmail_receipt" in result
+            or not isinstance(roles, dict) or roles.keys() != {"after_or_at", "by", "result"}
+            or not isinstance(indexes, list)
+            or any(type(index) is not int or not 0 <= index < len(citations) or index not in indexes
+                   for index in roles.values())
+            or len(set(roles.values())) != len(roles)):
+        raise ValueError("Интервал требует отдельные цитаты границ и вывода вместо точного времени")
+    bounds = {field: citations[index] for field, index in roles.items()}
+    paths = {citation["source"] for citation in bounds.values()}
+    if len(paths) != 1:
+        raise ValueError("Границы и вывод должны цитировать одну адресную справку")
+    return paths.pop(), bounds
 
 
 def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> None:
@@ -657,15 +711,17 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
         citations = row.get("evidence")
         if not isinstance(citations, list) or not citations:
             raise ValueError("Оценка без прочитанного первичного источника")
-        validate_citations(citations, unit, snapshot=snapshot)
-        for result in row.get("results", []):
+        results = row.get("results", [])
+        intervals = {index: interval_citations(result, citations)
+                     for index, result in enumerate(results) if "interval" in result}
+        records = validate_citations(citations, unit, snapshot=snapshot,
+                                     interval_paths={path for path, _ in intervals.values()})
+        for index, result in enumerate(results):
             identity = result["id"]
             if (not isinstance(identity, str) or not identity.startswith(row["id"] + "/")
                     or identity in seen_results):
                 raise ValueError("Каждый отдельный результат требует уникальный id основания/номер")
             seen_results.add(identity)
-            if not start < instant(result["at"]) <= end:
-                raise ValueError("Действие вне общего окна суток")
             finding = result.get("finding")
             if not isinstance(finding, str) or not finding.strip():
                 raise ValueError("Каждый результат требует внутренний вывод по источникам")
@@ -675,6 +731,13 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
                     or len(indexes) != len(set(indexes))):
                 raise ValueError("Каждый результат требует собственные цитаты датировки и итога")
             evidence = [citations[index] for index in indexes]
+            if index in intervals:
+                path, bounds = intervals[index]
+                validate_interval(records[path], bounds, evidence, unit, start, end)
+            elif not isinstance(result.get("at"), str):
+                raise ValueError("Требуется подтверждённое время или интервал действия")
+            elif not start < instant(result["at"]) <= end:
+                raise ValueError("Действие вне общего окна суток")
             primary = unit.get("primary_source")
             if primary and primary not in {item["source"] for item in evidence}:
                 raise ValueError("Результат должен цитировать собственное первичное основание")
