@@ -3,8 +3,8 @@
 
 Codex writes a `rate_limits` snapshot into every session rollout file. The most
 recent snapshot is an observation of the current weekly window only until its
-reset time; nothing else on this host knows it. Exit code is 0 when there is
-room, 1 when the window is close enough that heavy work should not start.
+reset time. Exit code is 1 when current weekly usage reaches the threshold
+for heavy work, or 0 when usage is below the threshold or unknown.
 """
 from __future__ import annotations
 
@@ -17,6 +17,22 @@ from datetime import datetime, timezone
 
 SESSIONS = os.path.expanduser("~/.codex/sessions")
 WEEKLY_WINDOW_MINUTES = 7 * 24 * 60
+
+
+def seconds_until_reset(window: dict) -> float:
+    return window["resets_at_epoch"] - datetime.now(timezone.utc).timestamp()
+
+
+def heavy_work_allowed(window: dict | None, *, threshold: float | None = None) -> bool | None:
+    """Evaluate the current weekly observation, or return None for an unknown budget."""
+    if window is None:
+        return None
+    seconds_left = seconds_until_reset(window)
+    if seconds_left <= 0:
+        return None
+    if threshold is None:
+        threshold = 99.0 if seconds_left < 6 * 60 * 60 else 95.0
+    return window["used_percent"] < threshold
 
 
 def weekly_snapshot(line: str, path: str) -> dict | None:
@@ -76,7 +92,7 @@ def latest() -> dict | None:
         except OSError:
             continue
         if found:
-            if found["resets_at_epoch"] <= datetime.now(timezone.utc).timestamp():
+            if seconds_until_reset(found) <= 0:
                 return None
             return found
     return None
@@ -84,17 +100,19 @@ def latest() -> dict | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--heavy-threshold", type=float, default=80.0,
-                        help="процент окна, выше которого тяжёлые задачи не запускаем")
+    parser.add_argument("--heavy-threshold", type=float,
+                        help="ручной порог остановки в процентах недельного окна "
+                             "(по умолчанию 95%%, менее чем за 6 часов до сброса 99%%)")
     parser.add_argument("--format", choices=["json", "text"], default="text")
     args = parser.parse_args()
 
     state = latest()
-    if not state:
+    allowed = heavy_work_allowed(state, threshold=args.heavy_threshold)
+    if allowed is None:
         print("бюджет Codex неизвестен: снимков rate_limits в сессиях нет "
               "или последнее наблюдение устарело")
         return 0
-    state["heavy_work_allowed"] = state["used_percent"] < args.heavy_threshold
+    state["heavy_work_allowed"] = allowed
     if args.format == "json":
         print(json.dumps(state, ensure_ascii=False, indent=2))
     else:
