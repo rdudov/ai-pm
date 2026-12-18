@@ -121,9 +121,8 @@ UNDELIVERED_SECONDS = tunable("PRODUCT_OWNER_UNDELIVERED_SECONDS", 1800)
 # How long the woken owner may take, and how long the two side channels may.
 WAKE_TIMEOUT = tunable("PRODUCT_OWNER_WAKE_TIMEOUT_SECONDS", 1800)
 MAIL_TIMEOUT = tunable("PRODUCT_OWNER_MAIL_TIMEOUT_SECONDS", 180)
-# Above this share of the weekly Codex window, heavy work does not start — the
-# same threshold `codex_budget.py` prints its verdict against.
-CODEX_HEAVY_PERCENT = tunable("PRODUCT_OWNER_CODEX_HEAVY_PERCENT", 80)
+# An explicit stand override. Zero falls back to the shared budget policy.
+CODEX_HEAVY_PERCENT = tunable("PRODUCT_OWNER_CODEX_HEAVY_PERCENT", 0) or None
 # Письма, которые при неудачной отправке не уходят в общую очередь проактивных
 # новостей, и что о каждом из них записано. Ответ принадлежит своей побудке,
 # оперативка — своему утру, а письмо о зарегистрированной инструкции пересобирается
@@ -608,13 +607,11 @@ def idle_reasons(report: dict, standing: dict, goals: list[dict] | None = None) 
             "src": "pid и стартовый тик ядра из .runner/runner.json",
         })
     window = codex_window()
-    if window and window["used_percent"] >= CODEX_HEAVY_PERCENT:
+    if codex_budget.heavy_work_allowed(window, threshold=CODEX_HEAVY_PERCENT) is False:
         reasons.append({
             "code": "codex_budget",
-            "text": f"исчерпан бюджет: недельное окно Codex израсходовано на "
-                    f"{window['used_percent']}%, сброс {window['resets_at']}. "
-                    "Пара «автор — проверяющий» жёсткая, поэтому по работе Claude "
-                    "проверяющего сейчас нет",
+            "text": f"тяжёлая работа на Codex приостановлена: недельное окно "
+                    f"израсходовано на {window['used_percent']}%, сброс {window['resets_at']}.",
             "src": f"снимок rate_limits в сессии Codex {window['observed_from']}",
         })
     # The only reason on this list tied to particular tasks, and therefore the

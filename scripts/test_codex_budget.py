@@ -6,8 +6,11 @@ from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from unittest import mock
 
+import pytest
+
 import codex_budget
 import claude_product_owner
+import thread_tick
 
 
 class CodexWeeklyBudgetTests(unittest.TestCase):
@@ -97,6 +100,82 @@ class CodexWeeklyBudgetTests(unittest.TestCase):
             f"сброс {datetime.fromtimestamp(reset, timezone.utc).isoformat(timespec='minutes')} "
             "(через 5.0 дн) — НЕ запускать тяжёлое на Codex\n",
         )
+
+
+@pytest.mark.parametrize(
+    "used, seconds_left, window_minutes, override, allowed",
+    [
+        (82, 3 * 86400, 10_080, None, True),
+        (94.99, 21_600, 10_080, None, True),
+        (95, 21_601, 10_080, None, False),
+        (95, 21_600, 10_080, None, False),
+        (98, 21_600, 10_080, None, False),
+        (95, 21_599, 10_080, None, True),
+        (98.99, 21_599, 10_080, None, True),
+        (99, 21_599, 10_080, None, False),
+        (100, 1, 10_080, None, False),
+        (100, 0, 10_080, None, None),
+        (100, -1, 10_080, None, None),
+        (100, 21_599, 300, None, None),
+        (None, 21_599, 10_080, None, None),
+        (98, 21_599, 10_080, 98, False),
+        (95, 21_600, 10_080, 96, True),
+        (100, 0, 10_080, 80, None),
+    ],
+)
+def test_cli_and_idle_reason_agree_on_the_same_window(
+    tmp_path, monkeypatch, capsys, used, seconds_left, window_minutes, override, allowed
+):
+    now = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(codex_budget, "datetime", mock.Mock(wraps=datetime, now=lambda tz: now))
+    monkeypatch.setattr(codex_budget, "SESSIONS", str(tmp_path))
+    monkeypatch.setattr(thread_tick, "CODEX_HEAVY_PERCENT", override)
+    if used is not None:
+        day = tmp_path / "2026" / "12" / "17"
+        day.mkdir(parents=True)
+        event = {
+            # The observation predates the decision. Its clock cannot select the threshold.
+            "timestamp": "2026-12-17T12:00:00Z",
+            "payload": {"rate_limits": {
+                "primary": {"used_percent": used, "window_minutes": window_minutes,
+                            "resets_at": int(now.timestamp()) + seconds_left},
+                "secondary": {"used_percent": 100, "window_minutes": 300,
+                              "resets_at": int(now.timestamp()) + 600},
+            }},
+        }
+        (day / "rollout.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+
+    args = ["codex_budget.py"]
+    if override is not None:
+        args += ["--heavy-threshold", str(override)]
+    for output_format in ("text", "json"):
+        monkeypatch.setattr(sys, "argv", args + ["--format", output_format])
+        assert codex_budget.main() == int(allowed is False)
+        output = capsys.readouterr().out
+        if allowed is None:
+            assert output.startswith("бюджет Codex неизвестен:")
+        elif output_format == "json":
+            result = json.loads(output)
+            assert result["heavy_work_allowed"] is allowed
+            assert result["used_percent"] == used
+            assert result["window_minutes"] == 10_080
+            assert result["resets_at_epoch"] == now.timestamp() + seconds_left
+        else:
+            assert output.endswith(" — можно\n" if allowed else " — НЕ запускать тяжёлое на Codex\n")
+
+    report = {
+        "live_runs": [], "waiting_user": [], "can_pick_up": [{"id": 1}],
+        "ready_to_start": [], "decided_not_done": [],
+    }
+    reasons = thread_tick.idle_reasons(report, {})
+    assert [reason["code"] for reason in reasons] == [
+        "codex_budget" if allowed is False else "none_observed"
+    ]
+    if allowed is False:
+        assert reasons[0]["text"].startswith("тяжёлая работа на Codex приостановлена:")
+        assert f"{float(used)}%" in reasons[0]["text"]
+        assert "проверяющ" not in reasons[0]["text"]
+        assert "rate_limits" in reasons[0]["src"]
 
 
 if __name__ == "__main__":
