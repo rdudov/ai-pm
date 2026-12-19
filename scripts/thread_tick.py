@@ -121,7 +121,7 @@ UNDELIVERED_SECONDS = tunable("PRODUCT_OWNER_UNDELIVERED_SECONDS", 1800)
 # How long the woken owner may take, and how long the two side channels may.
 WAKE_TIMEOUT = tunable("PRODUCT_OWNER_WAKE_TIMEOUT_SECONDS", 1800)
 MAIL_TIMEOUT = tunable("PRODUCT_OWNER_MAIL_TIMEOUT_SECONDS", 180)
-# An explicit stand override. Zero falls back to the shared budget policy.
+# An explicit diagnostic threshold. Zero leaves the threshold unset.
 CODEX_HEAVY_PERCENT = tunable("PRODUCT_OWNER_CODEX_HEAVY_PERCENT", 0) or None
 # Письма, которые при неудачной отправке не уходят в общую очередь проактивных
 # новостей, и что о каждом из них записано. Ответ принадлежит своей побудке,
@@ -666,7 +666,7 @@ def idle_reasons(report: dict, standing: dict, goals: list[dict] | None = None) 
         reasons.append({
             "code": "none_observed",
             "text": "причина простоя не наблюдается: ни другого продакта, ни занятого "
-                    "дерева, ни исчерпанного бюджета, ни вопроса к пользователю — "
+                    "дерева, ни вопроса к пользователю — "
                     "значит запускать надо",
             "src": "тот же снимок треда, в котором ни одна из известных причин не сработала",
         })
