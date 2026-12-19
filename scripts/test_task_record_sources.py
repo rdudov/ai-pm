@@ -2,8 +2,12 @@
 
 from datetime import datetime, timezone
 import copy
+import hashlib
+import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -20,8 +24,10 @@ def sources(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     content = tmp_path / "content"
     content.mkdir()
+    config = tmp_path / "threads.json"
+    config.write_text(json.dumps({"tasks_repo": str(repo)}))
     monkeypatch.setattr(memory, "ROOT", content)
-    monkeypatch.setattr(memory, "installation", lambda: {"tasks_repo": str(repo)})
+    monkeypatch.setattr(memory, "CONFIG", config)
     return repo / "tasks"
 
 
@@ -75,6 +81,174 @@ def test_task_records_require_a_direct_pytest_tmp_path_link(sources):
     (sources / base / "test_chain0").symlink_to("test_foreign0")
     expected.add(record(sources, f"{base}/test_chain1/progress.json"))
     assert set(memory.task_records(101)) == expected
+
+
+def attest(sources, task, reports, *, destination=None):
+    task_root = sources / task
+    records = {}
+    for path in reports:
+        info = path.stat()
+        records[path.relative_to(task_root).as_posix()] = {
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "st_dev": info.st_dev, "st_ino": info.st_ino, "st_size": info.st_size,
+            "st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns,
+        }
+    document = {"schema_version": 1, "task": task, "records": records}
+    path = (destination or task_root) / "product-owner/task-record-provenance.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document))
+    config = json.loads(memory.CONFIG.read_text())
+    config["task_record_provenance"] = {
+        "task": task, "bytes": path.stat().st_size,
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+    memory.CONFIG.write_text(json.dumps(config))
+    return path
+
+
+def publish_at_boundary(plan):
+    memory.publish_plan({**plan, "read_through": "2026-10-25T00:00:00+00:00"})
+    memory.publish_plan({"read_through": BOUNDARY}, expect_revision=1)
+    return memory.current_plan()
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_real_parametrized_tmp_paths_use_explicit_proof_in_both_consumers(sources, approved):
+    task = sources / "101-real"
+    task.mkdir(parents=True)
+    suite = task / "test_fixture_suite.py"
+    suite.write_text(
+        "import pytest\n"
+        "@pytest.mark.parametrize('case', range(4))\n"
+        "def test_fixture_generation_in_a_workspace(tmp_path, case):\n"
+        "    (tmp_path / 'findings.md').write_bytes(bytes([255, case]))\n"
+        "@pytest.mark.parametrize('case', range(2))\n"
+        "def test_capture_report_in_isolation(tmp_path, case):\n"
+        "    (tmp_path / 'verification.md').write_bytes(bytes([255, case]))\n",
+        encoding="utf-8",
+    )
+    workspace = task / "arbitrary-workspace"
+    subprocess.run(
+        [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "--basetemp", str(workspace), str(suite)],
+        cwd=task, check=True, env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+    )
+    cases = sorted(p for p in workspace.iterdir() if not p.is_symlink())
+    assert len(cases) == 6
+    assert len(list(workspace.glob("*current"))) == 2
+    reports = [p for case in cases for p in case.iterdir()]
+    for path in reports:
+        os.utime(path, (STAMP + 1, STAMP + 1))
+    if approved:
+        attest(sources, task.name, reports)
+
+    genuine = record(sources, "102-real/evidence/nested/findings.md")
+    linked_plan = {
+        "accepted_at": BOUNDARY, "read_through": BOUNDARY,
+        "now": ["previous result"],
+        "outcome_links": [{"now": 1, "next": [], "tasks": [101, 102]}],
+    }
+    if approved:
+        assert [row["source"] for row in startup.post_cursor(linked_plan)] == [str(genuine)]
+    else:
+        legacy_targets = {path.resolve() for path in workspace.glob("*current")}
+        expected = [path for path in reports if path.parent not in legacy_targets]
+        assert len(expected) == 4
+        assert set(memory.task_records(101)) == set(expected)
+        with pytest.raises(startup.InputLimitError, match=str(min(expected))):
+            startup.post_cursor(linked_plan)
+    plan = publish_at_boundary(linked_plan)
+    assert plan["unread_tasks"] == ([102] if approved else [101, 102])
+    assert plan["read_through"] == BOUNDARY
+
+
+@pytest.mark.parametrize("fault", [
+    "different-bytes", "same-bytes-new-inode", "edited-in-place", "symlink",
+    "new-neighbor", "missing", "wrong-task", "bad-digest", "invalid-format",
+    "bad-record-hash", "nested-proof",
+])
+def test_unconfirmed_files_keep_their_read_and_retention_obligations(sources, fault):
+    task = "101-real"
+    original = record(sources, f"{task}/evidence/manual-workspace/test_capture0/findings.md",
+                      b"fixture")
+    proof = attest(sources, task, [original],
+                   destination=original.parent if fault == "nested-proof" else None)
+    expected = original
+    if fault == "different-bytes":
+        replacement = record(sources, f"{task}/replacement", b"\xffeport!")
+        replacement.replace(original)
+    elif fault == "same-bytes-new-inode":
+        replacement = record(sources, f"{task}/replacement", b"fixture")
+        replacement.replace(original)
+    elif fault == "edited-in-place":
+        record(sources, str(original.relative_to(sources)), b"report!")
+    elif fault == "symlink":
+        replacement = record(sources, f"{task}/replacement", b"report!")
+        original.unlink()
+        original.symlink_to(replacement)
+    elif fault == "new-neighbor":
+        expected = record(sources, str(original.parent.relative_to(sources) / "verification.md"))
+    elif fault == "missing":
+        proof.unlink()
+    elif fault == "wrong-task":
+        moved = sources / "101-moved"
+        (sources / task).rename(moved)
+        expected = moved / original.relative_to(sources / task)
+        config = json.loads(memory.CONFIG.read_text())
+        config["task_record_provenance"]["task"] = moved.name
+        memory.CONFIG.write_text(json.dumps(config))
+    elif fault == "bad-digest":
+        proof.write_bytes(proof.read_bytes().replace(b"schema_version", b"schema-versioN"))
+    elif fault in {"invalid-format", "bad-record-hash"}:
+        document = json.loads(proof.read_text())
+        if fault == "invalid-format":
+            document["records"] = []
+        else:
+            row, = document["records"].values()
+            row["sha256"] = "0" * 64
+        proof.write_text(json.dumps(document))
+        config = json.loads(memory.CONFIG.read_text())
+        config["task_record_provenance"]["sha256"] = hashlib.sha256(proof.read_bytes()).hexdigest()
+        config["task_record_provenance"]["bytes"] = proof.stat().st_size
+        memory.CONFIG.write_text(json.dumps(config))
+    plan = {
+        "accepted_at": BOUNDARY, "read_through": BOUNDARY, "now": ["result"],
+        "outcome_links": [{"now": 1, "next": [], "tasks": [101]}],
+    }
+    assert list(memory.task_records(101)) == [expected]
+    if fault == "different-bytes":
+        with pytest.raises(startup.InputLimitError, match=str(expected)):
+            startup.post_cursor(plan)
+    else:
+        assert [row["source"] for row in startup.post_cursor(plan)] == [str(expected)]
+    assert publish_at_boundary(plan)["unread_tasks"] == [101]
+
+
+@pytest.mark.parametrize("condition", ["ordinary-parent", "ordinary-child", "gap",
+                                       "collision", "dangling", "foreign", "chain", "full-private"])
+def test_unconfirmed_earlier_instance_stays_required(sources, condition):
+    workspace = sources / "101-real/evidence/pytest-manual"
+    workspace.mkdir(parents=True, mode=0o700)
+    if condition == "ordinary-parent":
+        workspace.chmod(0o755)
+    earlier = record(sources, "101-real/evidence/pytest-manual/test_capture0/findings.md")
+    earlier.parent.chmod(0o755 if condition == "ordinary-child" else 0o700)
+    target_number = {"gap": 2, "collision": 11}.get(condition, 1)
+    for index in range(1, target_number + 1):
+        if condition != "gap" or index != 1:
+            (workspace / f"test_capture{index}").mkdir(mode=0o700)
+    target = workspace / f"test_capture{target_number}"
+    if condition == "collision":
+        (workspace / "test_capture1current").symlink_to("test_capture10")
+    elif condition == "dangling":
+        target = workspace / "test_capture2"
+    elif condition == "foreign":
+        target = record(sources, "102-real/test_capture1/findings.md").parent
+    elif condition == "chain":
+        target = workspace / "test_capture2"
+        target.symlink_to("test_capture1")
+    (workspace / "test_capturecurrent").symlink_to(target)
+    assert list(memory.task_records(101)) == [earlier]
 
 
 @pytest.mark.parametrize("workspace", ["test-runtime", "evidence/test-runtime",
