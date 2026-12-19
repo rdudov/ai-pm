@@ -107,13 +107,14 @@ class CodexWeeklyBudgetTests(unittest.TestCase):
     [
         (82, 3 * 86400, 10_080, None, True),
         (94.99, 21_600, 10_080, None, True),
-        (95, 21_601, 10_080, None, False),
-        (95, 21_600, 10_080, None, False),
-        (98, 21_600, 10_080, None, False),
+        (95, 21_601, 10_080, None, True),
+        (95, 21_600, 10_080, None, True),
         (95, 21_599, 10_080, None, True),
-        (98.99, 21_599, 10_080, None, True),
-        (99, 21_599, 10_080, None, False),
-        (100, 1, 10_080, None, False),
+        (99, 21_601, 10_080, None, True),
+        (99, 21_599, 10_080, None, True),
+        (100, 21_601, 10_080, None, True),
+        (100, 21_599, 10_080, None, True),
+        (100, 1, 10_080, None, True),
         (100, 0, 10_080, None, None),
         (100, -1, 10_080, None, None),
         (100, 21_599, 300, None, None),
@@ -134,7 +135,7 @@ def test_cli_and_idle_reason_agree_on_the_same_window(
         day = tmp_path / "2026" / "12" / "17"
         day.mkdir(parents=True)
         event = {
-            # The observation predates the decision. Its clock cannot select the threshold.
+            # Observation time and decision time are separate.
             "timestamp": "2026-12-17T12:00:00Z",
             "payload": {"rate_limits": {
                 "primary": {"used_percent": used, "window_minutes": window_minutes,
@@ -148,6 +149,8 @@ def test_cli_and_idle_reason_agree_on_the_same_window(
     args = ["codex_budget.py"]
     if override is not None:
         args += ["--heavy-threshold", str(override)]
+    reset_epoch = now.timestamp() + seconds_left
+    reset_at = datetime.fromtimestamp(reset_epoch, timezone.utc).isoformat(timespec="minutes")
     for output_format in ("text", "json"):
         monkeypatch.setattr(sys, "argv", args + ["--format", output_format])
         assert codex_budget.main() == int(allowed is False)
@@ -158,9 +161,14 @@ def test_cli_and_idle_reason_agree_on_the_same_window(
             result = json.loads(output)
             assert result["heavy_work_allowed"] is allowed
             assert result["used_percent"] == used
+            assert result["remaining_percent"] == round(100 - used, 1)
             assert result["window_minutes"] == 10_080
-            assert result["resets_at_epoch"] == now.timestamp() + seconds_left
+            assert result["resets_at_epoch"] == reset_epoch
+            assert result["resets_at"] == reset_at
         else:
+            remaining = round(100 - float(used), 1)
+            assert f"израсходовано {float(used)}% недельного окна, осталось {remaining}%" in output
+            assert f"сброс {reset_at}" in output
             assert output.endswith(" — можно\n" if allowed else " — НЕ запускать тяжёлое на Codex\n")
 
     report = {

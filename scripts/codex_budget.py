@@ -3,8 +3,9 @@
 
 Codex writes a `rate_limits` snapshot into every session rollout file. The most
 recent snapshot is an observation of the current weekly window only until its
-reset time. Exit code is 1 when current weekly usage reaches the threshold
-for heavy work, or 0 when usage is below the threshold or unknown.
+reset time. Usage is reported without a default stop. Exit code is 1 when
+current weekly usage reaches an explicitly supplied threshold, and 0 when
+no threshold is supplied or usage is below it or unknown.
 """
 from __future__ import annotations
 
@@ -30,9 +31,7 @@ def heavy_work_allowed(window: dict | None, *, threshold: float | None = None) -
     seconds_left = seconds_until_reset(window)
     if seconds_left <= 0:
         return None
-    if threshold is None:
-        threshold = 99.0 if seconds_left < 6 * 60 * 60 else 95.0
-    return window["used_percent"] < threshold
+    return threshold is None or window["used_percent"] < threshold
 
 
 def weekly_snapshot(line: str, path: str) -> dict | None:
@@ -102,7 +101,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--heavy-threshold", type=float,
                         help="ручной порог остановки в процентах недельного окна "
-                             "(по умолчанию 95%%, менее чем за 6 часов до сброса 99%%)")
+                             "(по умолчанию порог не задан)")
     parser.add_argument("--format", choices=["json", "text"], default="text")
     args = parser.parse_args()
 
