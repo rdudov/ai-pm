@@ -167,7 +167,7 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
         self.assertEqual(select_route({}, observed_codex(80), "print").model, "opus")
         self.assertEqual(select_route({}, observed_codex(80)).model, "fable")
         codex = codex_command("print", [])
-        self.assertEqual(codex[codex.index("-c") + 1], "model_reasoning_effort=xhigh")
+        self.assertEqual(codex[codex.index("-c") + 1], "model_reasoning_effort=high")
         # The Gmail door is print-shaped but keeps letters on the console model.
         self.assertEqual(select_model({}, "mail")[0], "fable")
         with mock.patch("claude_product_owner.inspect_observation") as observe:
@@ -337,12 +337,19 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
         self.assertEqual(record["engine"], "codex")
         self.assertEqual(record["codex_quota_observation"]["error"]["kind"], "codex_observation")
 
-    def test_print_entry_does_not_query_claude(self):
+    def test_codex_show_command_for_all_entries(self):
         with mock.patch("claude_product_owner.fetch_usage", side_effect=AssertionError("Claude queried")) as fetch, redirect_stdout(StringIO()) as out:
-            router.main(["--entry", "print", "--show-command"])
-        argv = json.loads(out.getvalue())
-        self.assertEqual(argv[0], router.CODEX_BIN)
-        self.assertIn("--ephemeral", argv)
+            for entry in ("interactive", "print", "mail"):
+                router.main(["--entry", entry, "--show-command"])
+        commands = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(len(commands), 3)
+        for argv in commands:
+            self.assertEqual(argv[0], router.CODEX_BIN)
+            self.assertEqual(argv[argv.index("--model") + 1], "gpt-6.3-astra")
+            self.assertEqual(argv[argv.index("-c") + 1], "model_reasoning_effort=high")
+        self.assertNotIn("--ephemeral", commands[0])
+        self.assertIn("--ephemeral", commands[1])
+        self.assertIn("--ephemeral", commands[2])
         fetch.assert_not_called()
 
     def test_mail_entry_ignores_legacy_claude_flag_without_claude_query(self):
@@ -375,7 +382,7 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "SILENT\n")
         self.assertIsNone(thread_tick.parse_composed_message(stdout.getvalue()))
         self.assertIn("product-owner: route selected; Codex", stderr.getvalue())
-        self.assertIn("Codex GPT-6.1 Sol", stderr.getvalue())
+        self.assertIn("Codex (gpt-6.3-astra, high)", stderr.getvalue())
         self.assertIn("codex diagnostic", stderr.getvalue())
 
     def test_only_observed_exhaustion_of_both_scoped_models_selects_codex(self):

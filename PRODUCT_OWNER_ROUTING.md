@@ -3,8 +3,8 @@
 All interactive, timer, mail, standup and goal-session entrypoints call
 `scripts/claude_product_owner.py`.
 
-The user's October 1, 2026 instruction switches every product owner to Codex
-GPT-6.1 Sol (`gpt-6.1-sol`) with effort `xhigh`. This decision takes precedence
+Every product owner uses Codex GPT-6.3 Astra (`gpt-6.3-astra`) with effort
+`high`, as agreed in task 1850. This routing takes precedence
 over legacy `--force-claude` and `--force-codex` compatibility flags: both
 `claude-pm` and `codex-pm` run the same Codex owner.
 
@@ -26,9 +26,8 @@ Legacy Claude-shaped print arguments continue through that same translation.
 The Claude quota helpers remain available for their direct callers but are not
 part of the product-owner launch path.
 
-Independent review temporarily uses Codex Astra (`gpt-6-astra`) at effort high
-following the user's later October 1 instruction. Authors remain Codex Sol at
-high; product owners remain Codex Sol at xhigh. Reviewer isolation is a fresh
-read-only session under `isolated_same_provider`, not a different-provider
-review. Companion selects the model and existing assurance strategy. Old author
+Companion defaults Codex authors to GPT-6.2 Sol (`gpt-6.2-sol`) at effort
+`high`. Independent review temporarily uses Codex Astra (`gpt-6-astra`) at
+effort `high` in a fresh read-only session under `isolated_same_provider`,
+following the user's October 1 instruction. Old author
 bindings require ordinary author re-admission; previous records are preserved.

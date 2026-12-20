@@ -48,8 +48,8 @@ CODEX_MODEL = "gpt-6.3-astra"
 # Все входы продакта используют Codex по слову пользователя 2026-10-01.
 # Модель поднята с gpt-6.1-sol до gpt-6.3-astra по слову пользователя
 # 2026-12-13: на смысловом разборе памяти astra держала заданный фокус строже
-# и находила больше проверяемых дефектов. Усилие xhigh остаётся прежним.
-CODEX_EFFORT = "xhigh"
+# и находила больше проверяемых дефектов.
+CODEX_EFFORT = "high"
 # `EX_TEMPFAIL` из sysexits.h — «временный отказ; просьбу следует повторить
 # позже». Единственный канал между этим запускателем и тем, кто его позвал, —
 # код возврата, и число здесь стандартное, а не наше: тот, кто следует той же
@@ -737,7 +737,10 @@ def main(argv: list[str] | None = None) -> int:
         os.execvpe(CLAUDE_BIN, command, environment)
         return 127
 
-    notice = "Продакт запущен через Codex GPT-6.1 Sol по решению пользователя."
+    notice = (
+        f"Продакт запущен через Codex ({route.model}, {CODEX_EFFORT}) "
+        "по решению пользователя."
+    )
     if shape == "interactive":
         print(notice, file=sys.stderr)
         os.execvpe(CODEX_BIN, command, os.environ)

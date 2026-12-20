@@ -1,6 +1,7 @@
-> Текущий временный выбор пользователя от 1 октября 2026: автор Codex Sol
-> high, проверяющий Codex Astra (`gpt-6-astra`) high в отдельной свежей read-only
-> сессии. Это `isolated_same_provider`, а не разносемейная проверка. Companion
+> С 15 декабря 2026 продакт работает на `gpt-6.3-astra` high, автор Codex —
+> на `gpt-6.2-sol` high. Временная проверка по решению от 1 октября использует
+> `gpt-6-astra` high в отдельной свежей read-only сессии
+> (`isolated_same_provider`). Companion
 > передаёт существующую assurance configuration и точную модель для review,
 > product-review, statement-review и review-candidate. Старые привязки меняются
 > штатным повторным допуском автора; исторические результаты не переименовываются.
@@ -29,9 +30,10 @@
 Автор с правом commit/push: `task_runner.py author TASK --repo REPO --runner
 codex --reviewer-runner codex --assurance-config
 skills/task-runner/scripts/codex_astra_assurance.json`.
-При запуске установленного модуля задай `TASK_AGENT_ROOT` корнем системы задач.
+Запускай через этот вход Companion для обоих профилей. Он выбирает
+`gpt-6.2-sol` high по умолчанию. Передавай `--model` только для явного выбора.
 Проверка: `task_runner.py review TASK` (без --repo и без подмены на start),
-связанная свежая read-only Astra/high. Автор — Sol/high. Точные параметры
+связанная свежая read-only Astra/high. Точные параметры
 текущей установленной команды уточняй через её `--help` только при запуске.
 Недоступная проверка останавливает работу. При возврате сохраняй семью пары,
 прими/оспорь замечания, запиши план и передай конкретный исправленный кандидат.
@@ -98,14 +100,14 @@ application adapter получает из серверного владельц�
 каталог задачи и не написал артефакты, хотя `touch` там возвращал 0.
 
 ```bash
-TASK_AGENT_ROOT=<корень установки системы задач> \
-.venv/bin/python -m task_agent.task_runner author tasks/<id>-<слаг> \
+.venv/bin/python skills/task-runner/scripts/task_runner.py author tasks/<id>-<слаг> \
   --repo <репозиторий> --runner codex --reviewer-runner codex \
   --assurance-config <Companion>/skills/task-runner/scripts/codex_astra_assurance.json
 ```
 
-**`TASK_AGENT_ROOT` обязателен при любом запуске ребёнка из установленного
-движка.** Родитель, запущенный через `-m`, считает корень от cwd и пишет в
+При прямой диагностике установленного движка через `-m` задай
+`TASK_AGENT_ROOT` корнем системы задач. Такой вызов использовался в случаях
+ниже. Родитель, запущенный через `-m`, считает корень от cwd и пишет в
 `runner.json` верный `-C <корень установки>`, но сторож
 `_run-child` запускается файлом
 `.venv/lib/python3.12/site-packages/task_agent/task_runner.py`, у него
