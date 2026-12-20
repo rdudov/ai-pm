@@ -209,9 +209,9 @@ def validate_composition(data: dict, editions: list[dict], activity: dict | None
         if not data.get("quiet") and any((row["action"].strip().casefold(), row["result"].strip().casefold()) ==
                (old["action"].strip().casefold(), old.get("result", row["result"]).strip().casefold()) for old in previous):
             raise ValueError("Повтор плана требует другого подхода или вопроса владельцу")
-    validate_compact(data)
     if activity is not None:
         standup_activity.validate(data, activity, snapshot=snapshot)
+    validate_compact(data)
     # Keep the existing plan guard off assessment evidence and daily summaries.
     # A summary can plainly report an unresolved or unconfirmed outcome.
     plan_text = {k: v for k, v in data.items()
@@ -234,12 +234,13 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 "outcome_ids":["связанные прежние обещания"],"plan_indexes":[0],
 "direction":"ключ действующего направления из daily_activity.directions",
 "task_ids":["id задач этих результатов"],"result_ids":["id подтверждённых исходов"],
-"summary":"краткий итог и существенная остановка для ячейки Вчера"}}],
+"outcome_in_results":{{"id совпавшего прежнего обещания":"id видимого вывода этой строки"}}}}],
 "activity_assessments":[{{"id":"id кандидата ИЛИ его observations из daily_activity","disposition":"result|no_change|outside_scope|insufficient",
 "reason":"что установлено по фактам",
 "evidence":[{{"source":"точный адрес из sources основания","quote":"дословный фрагмент первичного источника"}}],
 "results":[{{"id":"id основания/порядковый номер","at":"ISO8601 с зоной",
-"finding":"внутренний вывод по действию и результату","evidence_indexes":[0]}}]}}],
+"finding":"внутренний вывод по действию и результату","evidence_indexes":[0],
+"takeaway":"краткий вывод для ячейки Вчера"}}]}}],
 "extras":["важная новость"],"removed":[],"waiting":["понятное важное ожидание"],
 "waiting_count":0,"quiet":false,
 "questions":[{{"question":"выбор","recommendation":"совет","tradeoff":"цена"}}]}}
@@ -247,7 +248,8 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 ожидания и снятое. Колонки: Работа | Вчера | Сегодня → результат | Срок.
 Каждый прежний id получает один outcomes. Каждый неснятый итог привяжи один раз
 в rows.outcome_ids, каждый шаг — в rows.plan_indexes. Массивы могут быть пустыми.
-У строки без подтверждённых исходов опусти direction, task_ids, result_ids и summary.
+У строки без подтверждённых исходов опусти direction, task_ids и result_ids.
+outcome_in_results опусти, если совпадений нет.
 daily_activity перечисляет кандидатов. Для каждого открой полные findings/verification
 при наличии и датированные основания. В product_records адреса свежих материалов
 продакта заданы как directory/files. Читай проверки, установку и доставку, в том числе
@@ -323,21 +325,25 @@ same_outcome с коротким объяснением, какой вывод �
 выдачей сверь каждый пропуск с прочитанным первичным текстом: что именно уже
 показано, что осталось существенным, и чем обоснованы no_change и outside_scope.
 Свяжи каждый результат без duplicate_of ровно с одной строкой через result_ids.
-task_ids — точно задачи этих результатов. В «Вчера» этой строки показывается summary.
-Собирай строку по делу владельца. Разные дела одной задачи могут получить разные
-строки, общий результат нескольких задач — одну. Коротко укажи изменение и существенную
-остановку или препятствие. Когда несколько этапов относятся к одному делу, оставь
-одну краткую строку с тем, на чём оно остановилось. Если ход дела менялся внутри
-окна, привяжи промежуточный итог ко времени, чтобы он не звучал как состояние сейчас.
-Проверь каждое дело и важную оговорку по finding и цитатам,
-включая самостоятельные выводы при частичном пересечении. Подробности оставь в оценках.
-Отличай опыт от внедрения, задержку данных от нуля и ожидание от сделанного.
-Сопоставь работу с прежним обещанием и реальным следующим шагом по смыслу. Дай их
-в той же строке, когда они связаны. Если есть outcome_ids и result_ids, summary
-покрывает также существенные итоги связанных обещаний, включая то, что совпало
-лишь частично. Совпадающий вывод напиши один раз. Для строки только с прежним
-итогом берётся outcomes со знаками ✓ получилось, ◐ частично, → перенесено.
-Снятое с ✗ отдельно. Строка только с новым шагом получает прочерк в «Вчера».
+task_ids — точно задачи этих результатов. Для каждого неповторяющегося вывода
+выбери одно поле в results. takeaway — короткий готовый текст для владельца
+об изменении и существенной остановке или оговорке. stage_of — id вывода с
+takeaway в той же строке, если исход лишь этап того же дела и не добавляет
+самостоятельного ответа. У дубля оставь только duplicate_of и same_outcome
+для описания связи. Ссылка stage_of не заменяет отдельный вывод о другом вопросе.
+Проверь отдельность по finding и цитатам. Отличай опыт от внедрения, подготовку
+от запуска, задержку данных от нуля и ожидание от сделанного. Детали оставь
+в finding и evidence. Если вывод относится к промежуточному состоянию, обозначь
+время или этап. takeaway не содержит внутренних номеров, путей и служебных деталей.
+В «Вчера» программа соединит takeaway по порядку result_ids через «; ».
+Отдельного summary нет. Дела одной задачи могут занять разные строки. Краткие
+связанные выводы могут стоять в одной строке, если ячейка укладывается в 90 знаков.
+Сопоставь работу с прежним обещанием и следующим шагом по смыслу. В «Вчера»
+добавляются исходы связанных обещаний из outcomes со знаками ✓, ◐, →.
+Если весь существенный итог обещания, включая срок и подход при переносе,
+уже выражен в одном takeaway этой строки, укажи эту пару в outcome_in_results.
+Иначе оставь итог обещания отдельным текстом в outcomes. При нехватке места
+раздели строки. Снятое с ✗ отдельно. Строка только с новым шагом получает прочерк.
 Завершённое, остановленное и внеплановое оставь в таблице с итогом. Если продолжения
 нет, plan_indexes пуст; не придумывай действие или срок.
 Все ячейки в одну строку до 90 знаков. Максимум восемь строк с новыми шагами.
@@ -513,16 +519,22 @@ STATUS_MARKS = {"получилось": "✓", "частично": "◐", "пе�
 
 def table_rows(data: dict) -> list[list[str]]:
     outcomes = {row["id"]: row for row in data["outcomes"]}
+    results = {result["id"]: result for assessment in data.get("activity_assessments", [])
+               for result in assessment.get("results", [])}
     rows = []
     for row in data["rows"]:
-        if row.get("result_ids"):
+        if "summary" in row:
+            # Saved editions from before the takeaways were rendered directly.
             yesterday = row["summary"]
         else:
-            yesterday = "; ".join(
+            takeaways = [results[key]["takeaway"] for key in row.get("result_ids", [])
+                         if "stage_of" not in results[key]]
+            promise_details = [
                 f"{STATUS_MARKS[outcomes[key]['status']]} {outcomes[key]['detail']}" +
                 (f"; {outcomes[key]['deadline']}; {outcomes[key]['approach']}"
                  if outcomes[key]['status'] == 'перенесено' else '')
-                for key in row["outcome_ids"]) or "—"
+                for key in row["outcome_ids"] if key not in row.get("outcome_in_results", {})]
+            yesterday = "; ".join(takeaways + promise_details) or "—"
         plans = [data["plans"][index] for index in row["plan_indexes"]]
         rows.append([row["work"], yesterday,
                      "; ".join(f"{p['action']} → {p['result']}" for p in plans) or "—",
@@ -573,11 +585,9 @@ def validate_compact(data: dict) -> None:
             raise ValueError("Пустая строка работы")
         if not isinstance(row.get("work"), str) or not row["work"].strip():
             raise ValueError("Строка требует название работы")
-        if result_ids:
-            summary = row.get("summary")
-            if not isinstance(summary, str) or summary.strip() in {"", "—"}:
-                raise ValueError("Нужен краткий итог подтверждённой работы в ячейке «Вчера»")
-        elif any(key in row for key in ("summary", "direction", "task_ids")):
+        if "summary" in row and (not isinstance(row["summary"], str) or row["summary"].strip() in {"", "—"}):
+            raise ValueError("Нужен краткий итог подтверждённой работы в ячейке «Вчера»")
+        if not result_ids and any(key in row for key in ("summary", "direction", "task_ids", "outcome_in_results")):
             raise ValueError("Краткий итог требует подтверждённые результаты строки")
         actual += row["outcome_ids"]
         indexes += row["plan_indexes"]

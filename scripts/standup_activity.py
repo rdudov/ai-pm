@@ -738,6 +738,7 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
         raise ValueError("Каждый кандидат суток требует ровно одну оценку; чужие id запрещены")
     start, end = (instant(inventory["window"][key]) for key in ("start", "end"))
     seen_results, result_tasks, duplicates = set(), {}, []
+    takeaways, stages = set(), {}
     for row in decisions:
         disposition = row["disposition"]
         if disposition not in {"result", "no_change", "outside_scope", "insufficient"} or "duplicate_of" in row:
@@ -788,17 +789,30 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
                 raise ValueError("Результат должен цитировать собственное первичное основание")
             if "duplicate_of" in result:
                 target, reason = result["duplicate_of"], result.get("same_outcome")
-                if not isinstance(target, str) or not isinstance(reason, str) or not reason.strip():
+                if (not isinstance(target, str) or not isinstance(reason, str) or not reason.strip()
+                        or "takeaway" in result or "stage_of" in result):
                     raise ValueError("Повтор требует ссылку на отдельный результат и объяснение совпадения")
                 duplicates.append(target)
             else:
                 result_tasks[identity] = unit["task_id"]
+                if "stage_of" in result:
+                    target = result["stage_of"]
+                    if "takeaway" in result or not isinstance(target, str):
+                        raise ValueError("Этап требует только ссылку stage_of на итог своего дела")
+                    stages[identity] = target
+                else:
+                    takeaway = result.get("takeaway")
+                    if not isinstance(takeaway, str) or takeaway.strip() in {"", "—"}:
+                        raise ValueError("Самостоятельный исход требует короткий видимый takeaway")
+                    takeaways.add(identity)
             if "gmail_receipt" in result:
                 validate_gmail_delivery(result, evidence, Path(unit["root"]))
     if any(key not in result_tasks for key in duplicates):
-        raise ValueError("Повтор требует ссылку на отдельный видимый результат этой выборки")
+        raise ValueError("Повтор требует ссылку на отдельный результат этой выборки")
     reported = []
     for row in rows:
+        if "summary" in row:
+            raise ValueError("Ячейка «Вчера» собирается из takeaway и итогов обещаний")
         identities = row.get("result_ids", [])
         if not identities:
             continue
@@ -811,6 +825,14 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
         if (any(identity not in result_tasks for identity in identities)
                 or sorted(row["task_ids"]) != sorted({result_tasks[identity] for identity in identities})):
             raise ValueError("Итог ссылается на чужие или неподтверждённые работы")
+        visible_here = takeaways.intersection(identities)
+        if any(stages[key] not in visible_here for key in identities if key in stages):
+            raise ValueError("Этап требует видимый takeaway в своей строке")
+        shared = row.get("outcome_in_results", {})
+        if (not isinstance(shared, dict)
+                or any(key not in row["outcome_ids"] or not isinstance(target, str) or target not in visible_here
+                       for key, target in shared.items())):
+            raise ValueError("Совпавшее обещание требует видимый takeaway в своей строке")
         reported.extend(identities)
     if sorted(reported) != sorted(result_tasks):
         raise ValueError("Каждый подтверждённый результат суток должен быть связан с итогом ровно один раз")
