@@ -72,13 +72,13 @@ def document(inventory, disposition='result'):
                           'reason': 'Прочитаны датированные первичные результаты.',
                           'evidence': evidence, 'results': ([{'id':candidate['id']+'/1',
                               'at':NOW.isoformat(), 'finding':'Проверили вариант на копии.',
+                              'takeaway': f'Получен результат варианта {candidate["id"]}.',
                               'evidence_indexes':list(range(len(evidence)))}]
                               if disposition == 'result' else [])})
         if disposition == 'result':
             results.append({'direction': 'alpha', 'task_ids': [candidate['task_id']],
                             'work': 'Измерение',
                             'result_ids': [candidate['id'] + '/1'],
-                            'summary': f'Получен результат варианта {candidate["id"]}.',
                             'outcome_ids': [], 'plan_indexes': []})
     return {'intro': 'Продолжаю план.', 'headline': 'Получены результаты', 'plans': [],
             'outcomes': [], 'extras': [], 'removed': [], 'waiting': [],
@@ -384,6 +384,7 @@ def test_duplicate_is_one_observed_result_and_leaves_other_results_visible(runti
     match, = row['results']
     distinct = {**match, 'id': '2/2'}
     row['results'].append(distinct)
+    match.pop('takeaway')
     match.update(duplicate_of='1/1', same_outcome='Обе записи подтверждают одно измерение.')
     value['rows'][1]['result_ids'] = ['2/2']
     activity.validate(value, inventory)
@@ -466,8 +467,9 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
         assert 'Итоги прежнего плана' not in body
         assert 'следующих шагов 1' in body
         assert 'новое' not in body
-        for row in value['rows']:
-            assert body.count(row['summary']) == 1
+        for checked in value['activity_assessments']:
+            for result in checked['results']:
+                assert body.count(result['takeaway']) == 1
     with outbound.Ledger() as ledger:
         actual = ledger.thread('portfolio')['daily_editions'][-1]
     assert len(actual['composition']['outcomes']) == 5
@@ -479,24 +481,27 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     assert daily.table_rows(actual['composition'])[-1][2:] == ['—', '—']
 
 
-@pytest.mark.parametrize('bad', ['separate', 'blank', 'placeholder', 'too_long', 'line_break', 'unlinked',
+@pytest.mark.parametrize('bad', ['separate', 'blank', 'placeholder', 'too_long', 'line_break', 'unlinked', 'summary',
                                   'foreign_result', 'foreign_promise', 'foreign_plan'])
 def test_response_rejects_unrenderable_or_unlinked_table(runtime, bad):
     task(runtime, 1)
     inventory = activity.collect(NOW, 'UTC')
     value = document(inventory)
     row = value['rows'][0]
+    result = value['activity_assessments'][0]['results'][0]
     if bad == 'separate':
         value['daily_results'] = value['rows']
         value['rows'] = []
     elif bad == 'blank':
-        row['summary'] = ' '
+        result['takeaway'] = ' '
     elif bad == 'placeholder':
-        row['summary'] = '—'
+        result['takeaway'] = '—'
     elif bad == 'too_long':
-        row['summary'] = 'я' * 91
+        result['takeaway'] = 'я' * 91
     elif bad == 'line_break':
-        row['summary'] += '\n'
+        result['takeaway'] += '\n'
+    elif bad == 'summary':
+        row['summary'] = 'Переписанная ячейка'
     elif bad == 'unlinked':
         row['result_ids'] = []
     elif bad == 'foreign_result':
@@ -516,7 +521,7 @@ def test_no_actual_work_is_assessed_explicitly_and_cannot_be_fabricated_by_fresh
         value = document(inventory, disposition)
         activity.validate(value, inventory)
         value['rows'] = [{'direction': 'alpha', 'task_ids': ['1'], 'work': 'False',
-                                   'result_ids': ['1/1'], 'summary': 'False', 'outcome_ids': []}]
+                                   'result_ids': ['1/1'], 'outcome_ids': []}]
         with pytest.raises(ValueError, match='подтверждённ'):
             activity.validate(value, inventory)
 
@@ -704,26 +709,52 @@ def test_current_closed_and_addressed_history_sources_survive_stale_roots(runtim
         activity.validate(value,inventory)
 
 
-def test_two_different_results_of_one_source_can_share_one_summary(runtime):
+def test_distinct_takeaways_share_a_cell_and_intermediate_stage_requires_same_row_target(runtime):
     task(runtime,1)
     inventory = activity.collect(NOW,'UTC');value = document(inventory)
     second = copy.deepcopy(value['activity_assessments'][0]['results'][0])
     second['id'] = '1/2'; second['at'] = (NOW-timedelta(hours=1)).isoformat()
+    second['takeaway'] = 'Развёртывание проверили. Метрик ещё нет.'
     value['activity_assessments'][0]['results'].append(second)
     with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
         activity.validate(value,inventory)
     row = value['rows'][0]
     row['result_ids'].append('1/2')
-    row['summary'] = 'Оба варианта проверили на копии. Внедрение пока не подтверждено.'
     daily.validate_composition(value, [], inventory)
-    assert daily.table_rows(value) == [[row['work'], row['summary'], '—', '—']]
-    summary = row.pop('summary')
-    with pytest.raises(ValueError, match='Нужен краткий итог'):
+    assert daily.table_rows(value)[0][1].endswith(second['takeaway'])
+    for render in (daily.render_plain, daily.render_html):
+        assert second['takeaway'] in render(value)
+    second.pop('takeaway')
+    with pytest.raises(ValueError, match='Самостоятельный исход'):
         daily.validate_composition(value, [], inventory)
-    row['summary'] = summary
+    second['stage_of'] = '1/2'
+    with pytest.raises(ValueError, match='Этап требует видимый'):
+        daily.validate_composition(value, [], inventory)
+    second['stage_of'] = '1/1'
+    daily.validate_composition(value, [], inventory)
+    assert daily.table_rows(value)[0][1] == value['activity_assessments'][0]['results'][0]['takeaway']
     row['result_ids'][1] = '1/1'
     with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
         activity.validate(value,inventory)
+
+
+def test_prior_outcome_is_visible_unless_it_links_to_a_covering_takeaway(runtime):
+    task(runtime, 1)
+    inventory = activity.collect(NOW, 'UTC')
+    value = document(inventory)
+    row = value['rows'][0]
+    previous = [{'plans': [{'id': 'prior', 'action': 'Сверить итог'}]}]
+    takeaway = value['activity_assessments'][0]['results'][0]['takeaway']
+    row['outcome_ids'] = ['prior']
+    value['outcomes'] = [{'id': 'prior', 'status': 'получилось', 'detail': takeaway}]
+    daily.validate_composition(value, previous, inventory)
+    assert daily.table_rows(value)[0][1] == f'{takeaway}; ✓ {takeaway}'
+    row['outcome_in_results'] = {'prior': '1/1'}
+    daily.validate_composition(value, previous, inventory)
+    assert daily.table_rows(value)[0][1] == takeaway
+    row['outcome_in_results'] = {'prior': 'foreign/1'}
+    with pytest.raises(ValueError, match='Совпавшее обещание'):
+        daily.validate_composition(value, previous, inventory)
 
 
 def test_snapshot_survives_replacement_and_refuses_missing_or_altered_bytes(runtime):
