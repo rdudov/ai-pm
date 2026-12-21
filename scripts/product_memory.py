@@ -37,7 +37,6 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import sys
 from typing import Iterator
 
@@ -639,99 +638,22 @@ def validate_outcome_links(plan: dict) -> dict[int, dict]:
     return links
 
 
-def _pytest_tmp_path_cases(parent: Path, filenames: list[str]) -> Iterator[str]:
-    """Recognize the numbered directory directly named by a pytest current link."""
-    for name in filenames:
-        match = re.fullmatch(r"(test_\w{0,25})current", name)
-        if match is None:
-            continue
-        try:
-            target = (parent / name).readlink()
-        except OSError:
-            continue
-        prefix = match[1]
-        if (target.parent in (Path("."), parent.absolute())
-                and re.fullmatch(re.escape(prefix) + r"[0-9]+", target.name)):
-            yield target.name
-
-
-TASK_RECORD_IDENTITY = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
-
-
-def _confirmed_test_records(directory: Path, approval: object) -> dict[str, dict]:
-    """Load exact task-local evidence only when the installation pins it."""
-    if not isinstance(approval, dict) or approval.get("task") != directory.name:
-        return {}
-    size = approval.get("bytes")
-    if type(size) is not int or size < 1:
-        return {}
-    evidence = directory / "product-owner" / "task-record-provenance.json"
-    try:
-        if directory.is_symlink() or evidence.parent.is_symlink():
-            return {}
-        fd = os.open(evidence, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size != size:
-                return {}
-            payload = stream.read(size + 1)
-        if len(payload) != size or hashlib.sha256(payload).hexdigest() != approval.get("sha256"):
-            return {}
-        document = json.loads(payload)
-    except (OSError, ValueError, OverflowError, RecursionError):
-        return {}
-    if (not isinstance(document, dict) or type(document.get("schema_version")) is not int
-            or document["schema_version"] != 1 or document.get("task") != directory.name
-            or not isinstance(document.get("records"), dict)):
-        return {}
-    records = document["records"]
-    for path, identity in records.items():
-        relative = Path(path)
-        if (relative.is_absolute() or ".." in relative.parts or relative.as_posix() != path
-                or relative.name not in TASK_RECORD_NAMES or not isinstance(identity, dict)
-                or any(type(identity.get(field)) is not int for field in TASK_RECORD_IDENTITY)
-                or not isinstance(identity.get("sha256"), str)
-                or not re.fullmatch(r"[a-f0-9]{64}", identity["sha256"])):
-            return {}
-    return records
-
-
-def _matches_test_record(path: Path, identity: dict) -> bool:
-    def same_file(info: os.stat_result) -> bool:
-        return stat.S_ISREG(info.st_mode) and all(
-            getattr(info, field) == identity[field] for field in TASK_RECORD_IDENTITY)
-
-    try:
-        if not same_file(path.lstat()):
-            return False
-        # Refuse symlinks and avoid blocking if the file became a FIFO after lstat.
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            return (same_file(os.fstat(stream.fileno()))
-                    and hashlib.file_digest(stream, "sha256").hexdigest() == identity["sha256"]
-                    and same_file(path.lstat()))
-    except OSError:
-        return False
-
-
 def task_records(task_id: int) -> Iterator[Path]:
-    """Real task reports shared by plan acknowledgement and startup reading."""
-    config = installation()
-    task_root = Path(config.get("tasks_repo") or "") / "tasks"
+    """The task's own reports at its root, shared by plan acknowledgement and startup reading.
+
+    Until 21.12.2026 this walked the whole task directory, evidence included,
+    and told test fixtures from real reports by name heuristics. Each new way of
+    running tests inside a task slipped past them, and a fixture with an
+    undecodable byte stopped the morning standup three times (25.11, 13.12,
+    19.12). The root reports name any nested proof by address; the reader opens
+    it from there.
+    """
+    task_root = Path(installation().get("tasks_repo") or "") / "tasks"
     for directory in task_root.glob(f"{int(task_id)}-*"):
-        if ".runner" in directory.parts:
-            continue
-        confirmed = _confirmed_test_records(directory, config.get("task_record_provenance"))
-        for parent, dirnames, filenames in directory.walk():
-            fixture_dirs = {"test-runtime", ".runner", *_pytest_tmp_path_cases(parent, filenames)}
-            dirnames[:] = [name for name in dirnames if name not in fixture_dirs]
-            for name in TASK_RECORD_NAMES.intersection(filenames):
-                path = parent / name
-                if path.is_file():
-                    if confirmed and (identity := confirmed.get(path.relative_to(directory).as_posix())):
-                        if _matches_test_record(path, identity):
-                            continue
-                    yield path
+        for name in sorted(TASK_RECORD_NAMES):
+            path = directory / name
+            if path.is_file() and not path.is_symlink():
+                yield path
 
 
 def publish_plan(plan: dict, base: Path | None = None,
