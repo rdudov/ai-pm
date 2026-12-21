@@ -75,7 +75,9 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
         rules = " ".join(plain_russian.RULES.split())
         packet = {"plan": "", "snapshots": {}, "threads": {}, "recent_letters": []}
         for name, text in (
-            ("консольный ответ", STARTUP_PROMPT),
+            # Консоль открывается пустой и читает правила в загруженном AGENTS.
+            ("консольный ответ", (router.HOME / "AGENTS.md").read_text(encoding="utf-8")),
+            ("прежний старт с обзором", STARTUP_PROMPT),
             ("письмо", plain_russian.as_paragraph() + "\n\n" + thread_tick.verdict_block()),
             ("утренняя оперативка", plain_russian.as_paragraph() + "\n\n" + daily_standup.prompt(packet, "2026-08-24")),
         ):
@@ -113,7 +115,7 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
         appended = command[command.index("--append-system-prompt") + 1]
         self.assertIn(rules, " ".join(appended.split()))
         # Интерактивная консоль системного приказа не получает: её правила стоят
-        # в `STARTUP_PROMPT`, и он же не должен уехать вторым экземпляром.
+        # в AGENTS.md, и они не должны уехать вторым экземпляром.
         self.assertNotIn("--append-system-prompt", claude_command("opus", "interactive", []))
 
     def test_the_codex_route_gets_the_same_rules_before_the_prompt(self):
@@ -276,7 +278,16 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
         self.assertEqual(unforced[0], router.CODEX_BIN)
         self.assertEqual(forced_default[0], router.CODEX_BIN)
         self.assertEqual(forced_default[forced_default.index("--model") + 1], CODEX_MODEL)
-        self.assertTrue(forced_default[-1].endswith("Первый запрос пользователя: probe"))
+        # Слова после имени команды — первое сообщение; без них его нет вовсе,
+        # и до поручения сессия не зовёт ни модель, ни инструменты.
+        self.assertEqual(forced_default[-1], "probe")
+        self.assertNotIn(STARTUP_PROMPT, " ".join(unforced))
+        self.assertEqual(unforced, router.codex_command("interactive", []))
+        with mock.patch.dict(router.os.environ, {router.STARTUP_OVERVIEW_ENV: "1"}):
+            overview = shown({"seven_day": {"utilization": 90}},
+                             ["--entry", "interactive", "--", "probe"])
+        self.assertTrue(overview[-1].startswith(STARTUP_PROMPT))
+        self.assertTrue(overview[-1].endswith("Первый запрос пользователя: probe"))
         self.assertEqual(
             forced_opus_when_fable_exhausted[forced_opus_when_fable_exhausted.index("--model") + 1],
             CODEX_MODEL,

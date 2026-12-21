@@ -56,6 +56,15 @@ CODEX_EFFORT = "high"
 # договорённости, уже говорит этим кодом то же самое. Читает его почтовая дверь
 # соседнего репозитория (`mail_product_owner.ENGINE_NEVER_MOVED_EXIT`).
 ENGINE_NEVER_MOVED_EXIT = 75
+# Консоль открывается пустой и ждёт поручения: приказ общего обзора снят
+# 21.12.2026. С ним первый ответ приходил через 1,5–4,5 минуты и стоил
+# 44–80 тыс. токенов, а сторож ресурсов ради закрытия зависших сессий каждый раз
+# заставлял обозревать весь портфель. Обзор теперь делается по просьбе навыком
+# `.agents/skills/portfolio-overview`, правила языка консоль читает в AGENTS.md.
+# Прежний старт включается переменной: её ставит `scripts/codex-pm-v1`, а
+# поставленная в окружение установки, она возвращает обзор всем входам сразу.
+# Переменная и `STARTUP_PROMPT` живут до конца перехода на новую схему.
+STARTUP_OVERVIEW_ENV = "PRODUCT_OWNER_STARTUP_OVERVIEW"
 STARTUP_PROMPT = (
     "Ты работаешь как самостоятельный продакт-владелец. AGENTS.md уже загружен; "
     "следуй ему без повторного чтения. Это ручной общий обзор: прочитай редакцию портфельного "
@@ -77,7 +86,8 @@ STARTUP_PROMPT = (
     # Пользователь 23 августа 2026 просил исправить язык «отчётов и ответов», а
     # не одних писем. Интерактивная консоль системного приказа не получает —
     # `claude_command` добавляет его только фоновому `--entry print`, — поэтому
-    # правила стоят прямо здесь.
+    # в прежнем старте правила стоят прямо здесь; пустой старт берёт их из
+    # AGENTS.md.
     + plain_russian.as_paragraph()
 )
 
@@ -704,11 +714,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if shape == "interactive" and args.entry == "interactive":
         user_request = " ".join(extra).strip()
-        extra = [
-            STARTUP_PROMPT + (
-                f"\n\nПервый запрос пользователя: {user_request}" if user_request else ""
-            )
-        ]
+        if os.environ.get(STARTUP_OVERVIEW_ENV) == "1":
+            extra = [
+                STARTUP_PROMPT + (
+                    f"\n\nПервый запрос пользователя: {user_request}" if user_request else ""
+                )
+            ]
+        else:
+            # Слова после имени команды — первое сообщение сессии, без них
+            # сессия ждёт поручения: до него нет ни модели, ни инструментов.
+            extra = [user_request] if user_request else []
     command = (
         claude_command(route.model, shape, extra)
         if route.engine == "claude"

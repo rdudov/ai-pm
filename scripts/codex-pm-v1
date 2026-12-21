@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Прежний вход продакта: сессия начинается с общего обзора всех направлений.
+# Сохранён на время перехода; обычный вход — `codex-pm`, он открывается пустым.
+set -euo pipefail
+PRODUCT_OWNER_STARTUP_OVERVIEW=1 exec "$(dirname "$(readlink -f "$0")")/claude_product_owner.py" \
+  --entry interactive --force-codex "$@"

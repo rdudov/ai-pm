@@ -13,6 +13,15 @@ recovery. `--status` reports the Claude observation as `not_requested` and
 retains the latest observed Codex budget without inventing a remainder.
 `--select` prints the model; `--show-command` prints the selected argv.
 
+An interactive entry starts with no first message and waits for a request: no
+model call and no tool call happen before the user speaks. Words after the
+command name become that first message, which is how an automatic caller hands
+over one concrete instruction. The portfolio overview that every session used to
+begin with is now the `portfolio-overview` skill, run on request. The previous
+start is kept for the transition: `scripts/codex-pm-v1` sets
+`PRODUCT_OWNER_STARTUP_OVERVIEW=1`, and the same variable in the installation's
+environment restores the overview for every interactive entry at once.
+
 The existing Codex interactive and print execution paths are reused. Print
 callers receive only model output on stdout and routing diagnostics on stderr.
 Print and mail calls start a fresh `codex exec --ephemeral`, without persisting
