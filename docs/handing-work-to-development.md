@@ -27,11 +27,20 @@
 приёмку и прежний полезный результат. Перед запуском проверь актуальный план,
 бюджет, последний круг, работающих владельцев и отдельное рабочее дерево.
 
-Автор с правом commit/push: `task_runner.py author TASK --repo REPO --runner
-codex --reviewer-runner codex --assurance-config
-skills/task-runner/scripts/codex_astra_assurance.json`.
-Запускай через этот вход Companion для обоих профилей. Он выбирает
-`gpt-6.2-sol` high по умолчанию. Передавай `--model` только для явного выбора.
+Автор стандартного профиля запускается одной командой: `task_runner.py author
+TASK --repo REPO --runner codex --reviewer-runner codex --assurance-config
+skills/task-runner/scripts/codex_astra_assurance.json`. Другого входа для
+автора нет. У него полный доступ к диску и сети без запросов разрешения, как у
+`codex-full`. `REPO` — собственная рабочая копия задачи (клон или рабочее
+дерево), а не общая установленная копия: общую запускатель может не отдать из-за
+чужой незакрытой записи. Общей подписи Git у пользователя служб нет, поэтому
+тот, кто заводит автору свежий клон, задаёт в нём `user.name` и `user.email`.
+Автор сам проверяет запись в задачу, копию и Git до начала работы, сам коммитит и отправляет ветку; что делается без вопроса и что
+решает владелец, отвечает раздел «Standing permission and owner decisions» в
+`AGENTS.md` системы задач. Профиль dev-pipeline запускается командой
+`task_runner.py start TASK --workflow dev-pipeline --repo REPO`. Автор Codex
+работает на `gpt-6.2-sol` high по умолчанию. Передавай `--model` только для
+явного выбора.
 Проверка: `task_runner.py review TASK` (без --repo и без подмены на start),
 связанная свежая read-only Astra/high. Точные параметры
 текущей установленной команды уточняй через её `--help` только при запуске.
@@ -72,13 +81,14 @@ skills/task-runner/scripts/codex_astra_assurance.json`.
 ```bash
 cd "$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import product_memory; print(product_memory.tasks_repo())')"
 .venv/bin/python skills/task-creator/scripts/tasks_index.py add "Заголовок" "Суть" слаг [--project ...]
-.venv/bin/python skills/task-runner/scripts/task_runner.py start tasks/<id>-<слаг> \
-  --repo <репозиторий> [--repo <ещё-репозиторий> ...]
+.venv/bin/python skills/task-runner/scripts/task_runner.py author tasks/<id>-<слаг> \
+  --repo <рабочая-копия-задачи> [--repo <ещё-рабочая-копия> ...]
 ```
 
 Это штатный профиль основного исполнителя: семейство наследуется от продакта,
-обычный workflow и режим записи выбирает runner, а разрешённый Telegram-адрес
-application adapter получает из серверного владельца credentials. Отдельный
+обычный workflow и полный доступ задаёт сама команда `author`, а разрешённый
+Telegram-адрес application adapter получает из серверного владельца
+credentials. Отдельный
 проверяющий запускается одной командой `task_runner.py review TASK` без
 `--repo`: репозиторий, другую семью и read-only границу подкоманда берёт из
 допуска автора (`reviews/admissions.jsonl`). Наблюдено 2026-09-02 на задаче
@@ -87,12 +97,14 @@ application adapter получает из серверного владельц�
 проверяющего Claude и `sandbox_mode: read-only` на том же репозитории, что у
 автора.
 
-**Автора в режиме записи запускай подкомандой `author`, а не `start`.**
-`start` даёт ребёнку право только на рабочее дерево, и `.git` репозитория
-остаётся read-only: автор Codex не может ни закоммитить, ни опубликовать
-кандидат, и последний шаг доставки достаётся продакту. `author` добавляет
-`.git` в записываемые каталоги (`repository_write_directories`), и автор 1376
-под ней сам закоммитил и опубликовал. Наблюдено 2026-09-02 на задаче 1388:
+**Автора запускай подкомандой `author`, а не `start`.** С 21 декабря 2026
+(движок `c31daf4`) `author` даёт полный доступ и проверяет до запуска, что
+каждая названная копия — рабочее дерево Git, доступное на запись вместе с его
+каталогами Git. Общий `start` без `--sandbox-mode` по-прежнему запускает
+ограниченного исполнителя (`workspace-write`) и нужен только тогда, когда
+исполнителя ограничивают намеренно: в этом режиме `.git` репозитория остаётся
+read-only, автор Codex не может ни закоммитить, ни опубликовать кандидат, и
+последний шаг доставки достаётся продакту. Наблюдено 2026-09-02 на задаче 1388:
 `runner.json` запуска через `start` держал `writable_directories` без `.git`,
 проба той же командой `codex exec` дала `touch .git/…: Read-only file system`
 при записываемом каталоге задачи. Утверждение ребёнка «каталог read-only»
