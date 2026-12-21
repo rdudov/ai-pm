@@ -1049,10 +1049,9 @@ def model_failure_notice(thread: str, about: str, reason: str,
     day = moment.astimezone(daily_standup.LOCAL_ZONE).date().isoformat()
     deliver(thread, "alarm", "Продакт: модель не смогла написать письмо",
             f"Я должен был написать вам: {about}. Модель, которая пишет письма, "
-            f"не ответила ({reason}). Попробую снова при следующей проверке, "
-            "через 20 минут, и письмо придёт, когда модель ответит. Если такое "
-            "письмо пришло, а обещанного нет и через час, модель всё ещё "
-            "недоступна; подробности — в журнале службы.",
+            "не ответила. Попробую снова при следующей проверке, через 20 минут, "
+            "и письмо придёт, когда модель ответит. Если его нет и через час, "
+            "модель всё ещё недоступна; причина — в журнале службы.",
             moment, event_id=f"model-failure:{day}", selected_by="model_failure_notice")
     return {"at": moment.isoformat(), "thread": thread, "action": "fail",
             "delivered": None, "reason": f"письмо не написано: {reason}",
