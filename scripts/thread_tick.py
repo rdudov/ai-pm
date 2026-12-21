@@ -80,6 +80,7 @@ import process_map_recorder  # noqa: E402
 import startup_context  # noqa: E402
 import task_news  # noqa: E402
 import runner_contract  # noqa: E402
+import wake_shadow  # noqa: E402
 from process_map_schema import run_entrypoint  # noqa: E402
 from process_map_state import RUNNER_SCRIPTS, TERMINAL, _file_sha256, tunable  # noqa: E402
 from process_map_state import THREAD_STATE as STATE_DIR  # noqa: E402
@@ -469,6 +470,33 @@ def standing_events(report: dict, current: dict, stored: dict,
     return events, idle_reminder, held_reminder
 
 
+def goal_transitions(panel: list[dict], previous_goals: list[dict],
+                     moment: datetime) -> list[str]:
+    """Что изменилось в целях направления относительно прежней их записи."""
+    previous = {str(goal.get("id")): goal for goal in previous_goals}
+    seen = []
+    for goal in panel:
+        was = previous.get(str(goal["id"]))
+        if goal["control"] == "reinforced" and (
+                was is None or was.get("control") != "reinforced"):
+            codes = ", ".join(sorted({item["code"] for item in goal["signals"]}))
+            seen.append(
+                f"цель {goal['id']} переведена в усиленный контроль: {codes}")
+        if was is not None and was.get("state") != goal["state"]:
+            seen.append(
+                f"цель {goal['id']} перешла из {was.get('state')} в {goal['state']}")
+        if was is not None and goal.get("waiting"):
+            old_hash = (was.get("waiting") or {}).get("current_source_sha256")
+            new_hash = goal["waiting"].get("current_source_sha256")
+            if old_hash != new_hash:
+                if product_goal.waiting_unchanged(goal["waiting"], moment):
+                    seen.append(f"обновлено явное ожидание цели {goal['id']}; "
+                                "источник подтверждён решением владельца")
+                else:
+                    seen.append(f"изменился источник ожидания цели {goal['id']}")
+    return seen
+
+
 def goal_watch(thread: str, report: dict, stored: dict, moment: datetime) -> dict:
     """The durable goals of this direction: read, escalated and made loud.
 
@@ -488,7 +516,6 @@ def goal_watch(thread: str, report: dict, stored: dict, moment: datetime) -> dic
     A store that cannot be read is said out loud rather than treated as «целей
     нет»: an unreadable goal is the case where silence costs the most.
     """
-    previous = {str(goal.get("id")): goal for goal in stored.get("goals") or []}
     live_ids = {item["id"] for item in report["live_runs"]}
     try:
         for goal in product_goal.active(thread):
@@ -508,26 +535,7 @@ def goal_watch(thread: str, report: dict, stored: dict, moment: datetime) -> dic
                 "standing": [], "reminder": stored.get("goal_reminder"), "panel": [],
                 "objects": []}
 
-    transitions_seen = []
-    for goal in panel:
-        was = previous.get(str(goal["id"]))
-        if goal["control"] == "reinforced" and (
-                was is None or was.get("control") != "reinforced"):
-            codes = ", ".join(sorted({item["code"] for item in goal["signals"]}))
-            transitions_seen.append(
-                f"цель {goal['id']} переведена в усиленный контроль: {codes}")
-        if was is not None and was.get("state") != goal["state"]:
-            transitions_seen.append(
-                f"цель {goal['id']} перешла из {was.get('state')} в {goal['state']}")
-        if was is not None and goal.get("waiting"):
-            old_hash = (was.get("waiting") or {}).get("current_source_sha256")
-            new_hash = goal["waiting"].get("current_source_sha256")
-            if old_hash != new_hash:
-                if product_goal.waiting_unchanged(goal["waiting"], moment):
-                    transitions_seen.append(f"обновлено явное ожидание цели {goal['id']}; "
-                                            "источник подтверждён решением владельца")
-                else:
-                    transitions_seen.append(f"изменился источник ожидания цели {goal['id']}")
+    transitions_seen = goal_transitions(panel, stored.get("goals") or [], moment)
 
     reminder = stored.get("goal_reminder")
     standing_now = []
@@ -1538,6 +1546,16 @@ def main() -> int:
     with outbound.Ledger() as ledger:
         said = outbound.already_said(ledger.thread(args.thread))
 
+    # Теневой журнал: что вызвало этот вызов модели и вызвал бы его тик,
+    # сравнивающий с состоянием после её прошлого хода. Решений тика он не меняет.
+    shadow = wake_shadow.begin(
+        STATE_DIR, args.thread, moment, stored=stored, events=events, forced=args.force,
+        news=news, panel=goals["panel"],
+        reminders={"idle": idle_reminder, "undelivered": held_reminder,
+                   "goal": goals["reminder"]},
+        compare=lambda then, goals_then: transitions(then, current) + goal_transitions(
+            goals["panel"], goals_then, moment))
+
     environment = {**os.environ, "IS_SANDBOX": "1", "TASK_AGENT_OWNER_TURN": news["turn_id"]}
     try:
         model_input = prompt(report, events, reasons, said,
@@ -1552,6 +1570,7 @@ def main() -> int:
         reason = str(error)
         persist_wake_failure(state_path, record(None, True, retry=True), reason, previous)
         print(f"[{args.thread}] {reason}", file=sys.stderr)
+        wake_shadow.finish(shadow, failed="wake")
         return 1
     if result.returncode != 0:
         # The existing service journal owns engine failures, including output
@@ -1559,6 +1578,7 @@ def main() -> int:
         persist_wake_failure(
             state_path, record(None, True, retry=True),
             engine_failure(result, args.thread), previous)
+        wake_shadow.finish(shadow, failed="engine")
         return 1
     stored.pop("wake_failure", None)
     for diagnostic in route_diagnostics(result.stderr or ""):
@@ -1573,6 +1593,7 @@ def main() -> int:
             state_path, record(None, True, retry=True), message, error,
             retry_snapshot=previous)
         print(failure, file=sys.stderr)
+        wake_shadow.finish(shadow, failed="composer")
         return 1
     message_body = composed["body"] if composed else ""
 
@@ -1596,15 +1617,19 @@ def main() -> int:
 
     # Reread explicit checked outcomes written during this actual owner turn.
     # Cursor commitment is per task, so one idle task cannot eat another's news.
-    news_check = task_news.check(
-        news, task_news.observe(after_report, {"initialized": True,
-                                              "tasks": news["tasks"]}), recorded)
+    news_after = task_news.observe(after_report, {"initialized": True,
+                                                  "tasks": news["tasks"]})
+    news_check = task_news.check(news, news_after, recorded)
+    turn = {"started": started_runs(current, after), "handled": news["handled"],
+            "snapshot": after, "news": news_after,
+            "changes": lambda: transitions(current, after)}
     if not news_check["resolved"]:
         final = record(after, True)
         final["check"]["outcome"] = "сохранённый исход задачи не обработан: нет действия или проверенного препятствия"
         final["goal_post_check"] = goal_check
         task_news.save(state_path, final)
         print(f"[{args.thread}] {final['check']['outcome']}", file=sys.stderr)
+        wake_shadow.finish(shadow, failed="task_outcome_missing", **turn)
         return 1
 
     task_news.save(state_path, record(after, True))
@@ -1635,6 +1660,8 @@ def main() -> int:
         final["mail"] = mail
         final["goal_post_check"] = goal_check
         task_news.save(state_path, final)
+    wake_shadow.finish(shadow, reply=composed["kind"] if composed else "silent",
+                       mail=mail, **turn)
     print(message)
     # A wake-up that left a standing goal without either outcome is a failure of
     # this mechanism, not a quiet result: the exit code is the one signal that
