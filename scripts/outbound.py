@@ -23,7 +23,6 @@ HOME = Path(__file__).resolve().parent.parent
 LEDGER = HOME / "state" / "outbound.json"
 KEEP_LETTERS = 50
 KEEP_INSTRUCTIONS = 50
-IDLE_LETTER_SECONDS = 6 * 60 * 60
 
 EXTERNAL_INSTRUCTION = re.compile(r"(?:^|[-_])instruction\.md$", re.IGNORECASE)
 HANDOFF_HEADING = "Актуальная инструкция внешнему исполнителю:"
@@ -98,12 +97,6 @@ def already_said(entry: dict, limit: int = 6) -> list[dict]:
     return [{"at": item.get("at"), "event_id": item.get("event_id"),
              "subject": item.get("subject", ""), "excerpt": item.get("excerpt", "")}
             for item in entry.get("letters", [])[-limit:]]
-
-
-def kind_due(entry: dict, kind: str, now: datetime, seconds: int) -> bool:
-    """Whether a mechanical event kind is outside its existing time bound."""
-    previous = last_of_kind(entry, kind)
-    return previous is None or (now - previous).total_seconds() >= seconds
 
 
 def instruction_ready(task_dir: Path, instruction: Path) -> bool:

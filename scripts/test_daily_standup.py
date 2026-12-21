@@ -248,8 +248,6 @@ class DailyStandupRendering(unittest.TestCase):
                 for day in (15, 16):
                     daily.maybe_send(datetime(2026, 11, day, 10, tzinfo=timezone.utc), force=True)
                     plain = deliver.call_args.args[3]
-                    for phrase in daily.EMPTY_NEGATIVES:
-                        self.assertNotIn(phrase, plain.casefold())
                     extras = plain.split("Главное")[1].split("В работе")[0] if "Главное" in plain else ""
                     self.assertNotIn("фонов", extras)
                     self.assertIn("фонов", plain.split("Ждём событий")[1])
@@ -548,9 +546,6 @@ class PlanContinuity(unittest.TestCase):
                 daily.parse_composition(__import__('json').dumps(broken))
         value['waiting'] = ['<Все внешние события>']
         self.assertIn('&lt;Все внешние события&gt;', daily.render_html(value))
-        value['intro'] = 'Пока не проверено'
-        with self.assertRaises(ValueError):
-            daily.validate_composition(value, [])
 
 
 if __name__ == "__main__":

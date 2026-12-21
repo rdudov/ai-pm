@@ -74,7 +74,6 @@ import daily_standup  # noqa: E402
 import goal_session  # noqa: E402  (обращения только в рантайме: импорт взаимный)
 import outbound  # noqa: E402
 import product_goal  # noqa: E402
-import plain_russian  # noqa: E402
 import product_memory  # noqa: E402
 import process_map_recorder  # noqa: E402
 import startup_context  # noqa: E402
@@ -971,18 +970,6 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
             "state/outbound-journal.jsonl — все попытки доставки подряд"}
 
 
-def deliver_idle(thread: str, title: str, report: dict, reasons: list[dict],
-                 moment: datetime) -> dict:
-    """Send the observed idle outcome through its sole product channel."""
-    body = (f"[{title}] простоя не сняли: живых прогонов нет, "
-            f"к запуску {startable(report)}.\n\nПочему, по наблюдению:\n"
-            + "\n".join(f"- {item['text']}" for item in reasons))
-    return deliver(
-        thread, "idle",
-        f"Продакт: «{title}» ничего не запустил при непустой очереди",
-        body, moment)
-
-
 def product_review_boundary_violations() -> list[dict]:
     """Return enforced review boundaries that degraded to unavailable owners."""
     tasks_root = product_memory.tasks_repo() / "tasks"
@@ -1220,9 +1207,16 @@ def plan_block() -> str:
 """
 
 
-def verdict_block(*, mail_detail: bool = True) -> str:
-    """One output contract for both the ordinary tick and a goal session."""
-    contract = """Контракт результата:
+def verdict_block() -> str:
+    """One output contract for both the ordinary tick and a goal session.
+
+    It owns the envelope only: channel, event and JSON keys. How the letter
+    itself is written is the shared style text the launcher hands to every
+    turn (`plain_russian`); until 21.12.2026 this block also fixed a five-line
+    «Итог / Дальше / От вас» form and appended a reference section with a second
+    form, and the three disagreed.
+    """
+    return """Контракт результата:
 - сначала выбери канал и устойчивый event_id, затем текст. Ответ в текущем
   CLI-диалоге не дублируется почтой; технические отбивки — Telegram,
   продуктовые отчёты/вопросы — Gmail. Нет отдельного Gmail-события —
@@ -1232,18 +1226,11 @@ def verdict_block(*, mail_detail: bool = True) -> str:
   attachments — абсолютные пути. Один переход имеет один event_id независимо
   от формулировки; новое состояние — новый id. kind=question требует выбора,
   report сообщает пользовательский результат/завершение.
-- Обычное отдельное письмо: «Итог / Дальше / От вас», максимум пять строк.
-  Пустую «От вас» пропускай. Отчёт без вопроса, который войдёт в ближайшую
-  оперативку, отдельно не отправляй: выбери SILENT. Обязательный ответ,
-  документ и срочное событие доставляй прежним путём.
-- Для письма открой «Доставка и короткое текущее состояние» в docs/reference.md:
-  там требования к самодостаточному ответу, вопросу и ограничениям проверки.
-Правила языка передаёт общий маршрутизатор."""
-    if mail_detail:
-        contract += "\n" + startup_context.exact_section(
-            (HOME / "docs/reference.md").read_text(encoding="utf-8"),
-            "Доставка и короткое текущее состояние")
-    return contract
+- Отчёт без вопроса, который войдёт в ближайшую оперативку, отдельно не
+  отправляй: выбери SILENT. Обязательный ответ, документ и срочное событие
+  доставляй прежним путём.
+- Не выдумывай: факты, цены, сроки и варианты бери только из источников.
+Как писать само письмо — в тексте о стиле, который ты уже получил."""
 
 
 def prompt(report: dict, events: list[str], reasons: list[dict],
@@ -1315,7 +1302,7 @@ python3 scripts/task_news.py {report.get('thread', '')} --event '<event_id из 
 новость не разрешает запуск продукта на паузе. SILENT выбирает отсутствие письма
 после действия или записанного исхода.
 Верни SILENT или одно сообщение по контракту:
-{verdict_block(mail_detail=not bounded)}
+{verdict_block()}
 """
     rows = ("\n".join("- " + event for event in events) if event_text is events
             else startup_context.render(event_text))
@@ -1401,8 +1388,6 @@ def main() -> int:
     standing_now, idle_reminder, held_reminder = standing_events(
         report, current, stored, moment, reasons)
     events += standing_now + goals["standing"]
-    idle = bool(not report["live_runs"] and startable(report)
-                and not any(item["code"] == "goal_wait" for item in reasons))
 
     # Кем ведётся направление прямо сейчас. Пока цель под усиленным контролем не
     # разрешена, обычный режим — одна продолжающаяся сессия, а тик при ней
@@ -1639,18 +1624,11 @@ def main() -> int:
             args.thread, composed["kind"], composed["subject"], composed["body"],
             moment, attachments=composed["attachments"],
             event_id=composed["event_id"], selected_by="composer"))
-    elif idle and not (after or {}).get("live"):
-        # The owner was woken because the direction is standing still and said
-        # nothing. Silence is what the user complained about in as many words —
-        # «ни письма не было с вопросами/проблемами, ни информации на доске» — so
-        # the observed reason goes out on the same channel the verdict does.
-        with outbound.Ledger() as ledger:
-            idle_due = outbound.kind_due(
-                ledger.thread(args.thread), "idle", moment,
-                outbound.IDLE_LETTER_SECONDS)
-        if idle_due:
-            mail.append(deliver_idle(
-                args.thread, report["title"], report, reasons, moment))
+    # An idle direction whose owner chose silence gets no letter. Until
+    # 21.12.2026 code wrote one here from a template («простоя не сняли…»):
+    # nobody had understood the situation, and on 20.12 it reported eight tasks
+    # the owner had paused himself. Idleness still wakes the model, which writes
+    # if there is something to say.
     if mail or goal_check:
         # Written after the fact and into the same file the board reads, because
         # «письмо не ушло» is an observation about this check like every other

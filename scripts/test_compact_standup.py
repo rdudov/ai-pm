@@ -188,11 +188,15 @@ class JournalNews(unittest.TestCase):
         states = [dict(episode(97, True), id=str(i), title=f'Работа {i}') for i in range(5)]
         facts = jobs.required_news(states, None)
         self.assertLessEqual(len(facts), 3)
+        # The composer gets the facts and must not hide them in a quiet edition.
+        text = daily.prompt({'regular_jobs': states}, '2026-11-16')
+        for i in range(5): self.assertIn(f'Работа {i}', text.split('required_job_news')[-1])
         data = copy.deepcopy(SAMPLE); data['extras'] = []
-        daily.apply_job_news(data, {'regular_jobs': states})
-        plain = daily.render_plain(data)
-        for i in range(5): self.assertIn(f'Работа {i}', plain.split('Главное')[1].split('В работе')[0])
-        self.assertFalse(data['quiet'])
+        with self.assertRaises(ValueError):
+            daily.check_job_news(data, {'regular_jobs': states})
+        data['extras'] = ['Резервная копия кода не обновлялась пять дней; разбираюсь.']
+        data['quiet'] = False
+        daily.check_job_news(data, {'regular_jobs': states})
 
     def test_real_reader_to_packet_to_composer_to_news_with_controlled_transport(self):
         rows = [journal(NOW-timedelta(days=4), "example.service: Failed with result 'exit-code'."),
@@ -203,13 +207,15 @@ class JournalNews(unittest.TestCase):
         with mock.patch.object(jobs.product_memory, 'installation', return_value={'regular_jobs':[CONFIG]}), \
              mock.patch.object(jobs.subprocess, 'run', side_effect=read):
             states = jobs.collect(NOW)
-        answer = copy.deepcopy(SAMPLE); answer['extras']=[]
+        told = 'Архив четыре дня не обновлялся, вчера восстановился сам; слежу.'
+        answer = copy.deepcopy(SAMPLE); answer['extras']=[told]
         with mock.patch.object(daily.subprocess, 'run', return_value=subprocess.CompletedProcess([],0,json.dumps(answer),'')) as model:
             data = daily.compose({'regular_jobs':states}, '2026-11-16')
         self.assertIn('last_success', model.call_args.kwargs['input'])
         self.assertIn('journal:example', model.call_args.kwargs['input'])
-        self.assertIn('теперь работает', daily.render_plain(data))
-        self.assertIn('теперь работает', daily.render_html(data))
+        self.assertIn('теперь работает', model.call_args.kwargs['input'].split('required_job_news')[-1])
+        self.assertIn(told, daily.render_plain(data))
+        self.assertIn(told, daily.render_html(data))
 
 
 if __name__ == '__main__': unittest.main()

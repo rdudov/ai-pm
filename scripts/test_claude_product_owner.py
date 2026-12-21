@@ -63,66 +63,45 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
         self.assertIn("минимально необходимый код", STARTUP_PROMPT)
         self.assertIn("Не превращай сводку в технический лог", STARTUP_PROMPT)
 
-    def test_every_text_for_the_user_carries_the_same_language_rules(self):
-        # 2026-08-23: «мне реально сложно читать, что ты пишешь… я трачу больше
-        # времени и быстрее устаю, читая твои отчёты и ответы». Пользователь
-        # назвал отчёты и ответы, а правила языка до этого стояли только в
-        # контракте письма. Тест проверяет совпадение одного текста везде, а не
-        # похожие слова в разных местах.
+    def test_one_style_text_reaches_every_engine_and_entry(self):
+        """Текст о стиле лежит в одном навыке, и вход отдаёт его каждому ходу.
+
+        До 21.12.2026 правила языка стояли в пяти местах и спорили друг с
+        другом. Тест держит устройство, а не слова: текст один, и его получают
+        консоль и фон обоих движков, включая ответы, промпт которых собирает
+        почтовая дверь соседнего репозитория.
+        """
+        style = plain_russian.text()
+        self.assertTrue(style)
+        self.assertFalse(style.startswith("---"))
+        for entry in ("interactive", "print"):
+            with self.subTest(engine="claude", entry=entry):
+                command = claude_command("opus", entry, [])
+                self.assertEqual(command[command.index("--append-system-prompt") + 1], style)
+            with self.subTest(engine="codex", entry=entry):
+                command = router.codex_command(entry, [])
+                setting = command[command.index("-c", command.index("-c") + 1) + 1]
+                key, value = setting.split("=", 1)
+                self.assertEqual(key, "developer_instructions")
+                self.assertEqual(json.loads(value), style)
+
+    def test_no_second_copy_of_the_style_text_in_rules_or_prompts(self):
         import daily_standup
         import thread_tick
 
-        rules = " ".join(plain_russian.RULES.split())
         packet = {"plan": "", "snapshots": {}, "threads": {}, "recent_letters": []}
+        marker = "Оговорка — «не проверено»"
+        self.assertIn(marker, plain_russian.text())
         for name, text in (
-            # Консоль открывается пустой и читает правила в загруженном AGENTS.
-            ("консольный ответ", (router.HOME / "AGENTS.md").read_text(encoding="utf-8")),
+            ("AGENTS.md", (router.HOME / "AGENTS.md").read_text(encoding="utf-8")),
             ("прежний старт с обзором", STARTUP_PROMPT),
-            ("письмо", plain_russian.as_paragraph() + "\n\n" + thread_tick.verdict_block()),
-            ("утренняя оперативка", plain_russian.as_paragraph() + "\n\n" + daily_standup.prompt(packet, "2026-08-24")),
+            ("письмо", thread_tick.verdict_block()),
+            ("утренняя оперативка", daily_standup.prompt(packet, "2026-08-24")),
         ):
             with self.subTest(path=name):
-                self.assertIn(rules, " ".join(text.split()))
+                self.assertNotIn(marker, text)
 
-    def test_the_shared_rules_own_the_term_and_the_cause(self):
-        """Правило о термине и о причине живёт здесь, а не в контракте письма.
-
-        24 августа 2026 проверка прочла настоящий ответ продакта на письмо
-        пользователя и нашла в нём `lifecycle`, `drop` и `idle` без перевода.
-        Правило «ни одного внутреннего термина без расшифровки» тогда стояло
-        только в `thread_tick.verdict_block()`, а ответ на письмо собирает
-        почтовая дверь соседнего репозитория и до этого блока не доходит.
-        Тест держит владельца: вернуть эти два правила в один промпт — значит
-        снова оставить без них все остальные пути к человеку.
-        """
-        rules = " ".join(plain_russian.RULES.split())
-        self.assertIn("Внутренние термины без расшифровки", rules)
-        self.assertIn("Сначала вывод", rules)
-        self.assertNotIn("Подлежащее", rules)
-
-    def test_the_background_entry_carries_the_rules_for_prompts_built_elsewhere(self):
-        """Ответ на письмо и ответ на просьбу из разговора промпта здесь не имеют.
-
-        Их собирает почтовая дверь соседнего репозитория (`agent_prompt` и
-        `wake_prompt` в `mail_product_owner.py`), а запускает она
-        `claude_product_owner.py --entry print`. Перечислять такие пути по именам
-        значит через круг пропустить следующий, поэтому правила висят на самом
-        входе, а не на списке промптов.
-        """
-        rules = " ".join(plain_russian.RULES.split())
-        command = claude_command("opus", "print", [])
-        self.assertIn("--append-system-prompt", command)
-        appended = command[command.index("--append-system-prompt") + 1]
-        self.assertIn(rules, " ".join(appended.split()))
-        # Интерактивная консоль системного приказа не получает: её правила стоят
-        # в AGENTS.md, и они не должны уехать вторым экземпляром.
-        self.assertNotIn("--append-system-prompt", claude_command("opus", "interactive", []))
-
-    def test_the_codex_route_gets_the_same_rules_before_the_prompt(self):
-        # У `codex exec` нет `--append-system-prompt`, промпт он читает со stdin.
-        # Правила встают перед ним: контракт письма требует `ПОВОД` первой
-        # строкой, и приказ, поставленный последним, вписал бы перед ним абзац.
-        rules = " ".join(plain_russian.RULES.split())
+    def test_the_codex_print_route_passes_the_prompt_unchanged(self):
         completed = mock.Mock(returncode=0, stdout="ПОВОД: польза\n", stderr="")
         with mock.patch.object(router.subprocess, "run", return_value=completed) as run, \
                 mock.patch.object(router.sys, "stdin", StringIO("сам промпт")), \
@@ -130,9 +109,7 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
                                   return_value=self.observation_forcing_codex()), \
                 redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             router.main(["--entry", "print", "--force-codex"])
-        sent = run.call_args.kwargs["input"]
-        self.assertIn(rules, " ".join(sent.split()))
-        self.assertTrue(sent.strip().endswith("сам промпт"))
+        self.assertEqual(run.call_args.kwargs["input"], "сам промпт")
 
     def observation_forcing_codex(self):
         return router.UsageObservation(

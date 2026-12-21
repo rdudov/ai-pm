@@ -170,7 +170,7 @@ def test_event_base_counts_actual_loaded_rules_and_language_as_characters(tmp_pa
     (tmp_path / "AGENTS.md").write_text(rules)
     monkeypatch.setattr(startup.claude_product_owner, "HOME", tmp_path)
     base = "common instruction"
-    size = len(rules + startup.claude_product_owner.plain_russian.as_paragraph() + "\n\n" + base)
+    size = len(rules + startup.claude_product_owner.plain_russian.text() + "\n\n" + base)
     monkeypatch.setattr(startup, "MAX_EVENT_BASE_CHARS", size)
     assert startup.checked_prompt("event payload", event_base=base) == "event payload"
     monkeypatch.setattr(startup, "MAX_EVENT_BASE_CHARS", size - 1)

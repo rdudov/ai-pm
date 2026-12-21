@@ -144,6 +144,8 @@ systemd; внешние каналы связи настраиваются от�
 ## Куда идти за подробностями
 
 - [AGENTS.md](AGENTS.md) — роль, принципы и порядок продуктовой работы;
+- [.agents/skills/writing-to-owner/SKILL.md](.agents/skills/writing-to-owner/SKILL.md) —
+  единственный текст о том, как писать владельцу и ставить задачу исполнителю;
 - [docs/handing-work-to-development.md](docs/handing-work-to-development.md) —
   как продуктовая потребность становится технической работой;
 - [docs/goal-control.md](docs/goal-control.md) — как ведётся длительная или

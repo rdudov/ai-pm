@@ -19,7 +19,6 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import outbound  # noqa: E402
-import plain_russian  # noqa: E402
 import product_memory  # noqa: E402
 import startup_context  # noqa: E402
 import regular_jobs  # noqa: E402
@@ -32,7 +31,6 @@ SEND_HOUR = 8
 MODEL_TIMEOUT = 1800
 MAX_COMPOSITION_BYTES = 16 * 1024 * 1024
 FAILURE_RETRY_SECONDS = 3600
-EMPTY_NEGATIVES = ("не сделано", "не проверено", "ещё не", "еще не", "пока не")
 
 
 def source_packet(moment: datetime, *, snapshot: Path | None = None) -> dict:
@@ -212,14 +210,6 @@ def validate_composition(data: dict, editions: list[dict], activity: dict | None
     if activity is not None:
         standup_activity.validate(data, activity, snapshot=snapshot)
     validate_compact(data)
-    # Keep the existing plan guard off assessment evidence and daily summaries.
-    # A summary can plainly report an unresolved or unconfirmed outcome.
-    plan_text = {k: v for k, v in data.items()
-                 if k not in {"activity_assessments", "previous_edition_reads", "rows"}}
-    plan_text["rows"] = [{k: v for k, v in row.items() if k != "summary"} for row in data["rows"]]
-    text = json.dumps(plan_text, ensure_ascii=False).casefold()
-    if any(phrase in text for phrase in EMPTY_NEGATIVES):
-        raise ValueError("Препятствие нужно превратить в действие или вопрос")
 
 
 def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> str:
@@ -367,8 +357,9 @@ waiting_count — общее число внешних ожиданий, вкл�
 Тихий день: quiet=true, короткое «Без изменений. В работе N, вопросов нет»;
 в этом случае план и итоги всё равно сохраняются, но никаких новых событий,
 вопросов или снятий. Не используй quiet для сокрытия обязательной новости.
-regular_jobs — первичный журнал регулярных работ. Обязательные факты дверь
-добавляет в Главное сама: учитывай их в пределе трёх, не дублируй.
+regular_jobs — первичный журнал регулярных работ. Каждый факт из
+required_job_news — обязательная новость Главного в пределе трёх: перескажи его
+своими словами, скажи, что это значит для владельца и что ты делаешь.
 Пиши кратко во всех разделах, включая тему. Прежние планы и квитанции даны в
 previous_editions. До вывода прочитай полные body_source и html_source тех же
 редакций командой --source выше, подставляя их source, bytes и sha256.
@@ -378,9 +369,8 @@ previous_editions. До вывода прочитай полные body_source �
 сверки. При ошибке чтения прекрати составление, не подставляй выдержку.
 Не выдумывай факты; прочитай полный текущий план и относящиеся оригиналы.
 wake_health дверь добавит в ожидания; это не сделанная работа.
-{plain_russian.as_bullet()}
 Источник:
-{startup_context.render(packet)}
+{startup_context.render({**packet, "required_job_news": job_news(packet)})}
 """
 
 
@@ -478,8 +468,7 @@ def compose(packet: dict, local_date: str, *, snapshot: Path | None = None) -> d
                 raise RuntimeError(thread_tick.engine_failure(result, "daily"))
             try:
                 data = compose_response(result.stdout or "", path, attempt_id, packet, snapshot=snapshot)
-                apply_job_news(data, packet)
-                # Job news only changes headline, extras and quiet.
+                check_job_news(data, packet)
                 validate_composition(data, packet.get("previous_editions", []))
                 return data
             except standup_activity.SourceUnavailable:
@@ -492,16 +481,23 @@ def compose(packet: dict, local_date: str, *, snapshot: Path | None = None) -> d
     raise AssertionError("unreachable")
 
 
-def apply_job_news(data: dict, packet: dict) -> None:
+def job_news(packet: dict) -> list[str]:
+    """Regular-job failures the owner must hear about, as facts for the model.
+
+    Until 21.12.2026 the door pasted these facts into the headline itself, and
+    the owner read lines such as «Копия кода 88: состояние неизвестно, журнал
+    недоступен» that nobody had explained. Now the composer gets them and says
+    in its own words what they mean; the door only checks they were not hidden.
+    """
     editions = packet.get("previous_editions", [])
     previous_at = editions[-1].get("at") if editions else None
-    facts = regular_jobs.required_news(packet.get("regular_jobs", []), previous_at)
-    if facts:
-        data["extras"] = facts + data["extras"]
-        if data["quiet"] or not data["headline"].strip():
-            data["headline"] = facts[0] if len(facts[0]) <= 150 else "Сверка регулярных работ"
-        data["quiet"] = False
-    validate_compact(data)
+    return regular_jobs.required_news(packet.get("regular_jobs", []), previous_at)
+
+
+def check_job_news(data: dict, packet: dict) -> None:
+    if job_news(packet) and (data["quiet"] or not data["extras"]):
+        raise ValueError("Сбой регулярной работы из required_job_news — обязательная "
+                         "новость Главного; тихий выпуск его скрывает")
 
 
 # Preserve sentence punctuation supplied by the composer.
@@ -797,9 +793,6 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
             health_items = []
             for row in packet["wake_health"]:
                 detail = f"{row['product']}: восстановить фоновую проверку. Причина: {row['blocker']}"
-                if any(phrase in detail.casefold() for phrase in EMPTY_NEGATIVES):
-                    print(f"[daily wake health] {detail}", file=sys.stderr)
-                    detail = "Восстановить фоновую проверку. Причина и направление — в журнале службы."
                 health_items.append(ends_sentence(detail))
         data["waiting"].extend(health_items)
     plain, html = render_plain(data), render_html(data)

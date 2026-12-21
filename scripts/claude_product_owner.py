@@ -60,7 +60,8 @@ ENGINE_NEVER_MOVED_EXIT = 75
 # 21.12.2026. С ним первый ответ приходил через 1,5–4,5 минуты и стоил
 # 44–80 тыс. токенов, а сторож ресурсов ради закрытия зависших сессий каждый раз
 # заставлял обозревать весь портфель. Обзор теперь делается по просьбе навыком
-# `.agents/skills/portfolio-overview`, правила языка консоль читает в AGENTS.md.
+# `.agents/skills/portfolio-overview`. Текст о стиле консоль, как и фон, получает
+# от этого входа (`plain_russian`).
 # Прежний старт включается переменной: её ставит `scripts/codex-pm-v1`, а
 # поставленная в окружение установки, она возвращает обзор всем входам сразу.
 # Переменная и `STARTUP_PROMPT` живут до конца перехода на новую схему.
@@ -82,13 +83,7 @@ STARTUP_PROMPT = (
     "ли ничего не делать, убрать или отключить лишнее, настроить или переиспользовать "
     "существующее, упростить, и только затем заказывать минимально необходимый код. "
     "Не превращай сводку в технический лог и не проси подтверждения для безопасных read-only проверок "
-    "в доступных каталогах. "
-    # Пользователь 23 августа 2026 просил исправить язык «отчётов и ответов», а
-    # не одних писем. Интерактивная консоль системного приказа не получает —
-    # `claude_command` добавляет его только фоновому `--entry print`, — поэтому
-    # в прежнем старте правила стоят прямо здесь; пустой старт берёт их из
-    # AGENTS.md.
-    + plain_russian.as_paragraph()
+    "в доступных каталогах."
 )
 
 
@@ -549,22 +544,25 @@ def workspace_access() -> list[str]:
             for flag in ("--add-dir", directory)]
 
 
+# Этот вход — единственное место, через которое проходит каждый ход продакта:
+# консоль, письмо треда, оперативка, сессия по цели, ответ на входящее письмо и
+# на просьбу из разговора (два последних промпта собирает почтовая дверь
+# соседнего репозитория). Поэтому текст о стиле отдаётся здесь, обоим движкам
+# и обоим видам входа, а не вписывается в каждый промпт.
+
+
 def claude_command(model: str, entry: str | None, extra: list[str]) -> list[str]:
     if entry == "interactive":
         return [
             CLAUDE_BIN, "--model", model, "--name", "product-owner",
+            "--append-system-prompt", plain_russian.text(),
             *workspace_access(), "--dangerously-skip-permissions",
             "--setting-sources", "project", *extra,
         ]
     if entry == "print":
         return [
             CLAUDE_BIN, "--model", model, "--print", "--name", "product-owner-background",
-            # Единственное место, через которое проходит каждый фоновый ход
-            # продакта: письмо треда, утренняя оперативка, непрерывная сессия по
-            # цели, ответ на входящее письмо и ответ на просьбу из разговора. Два
-            # последних промпта собирает почтовая дверь соседнего репозитория, и
-            # правил языка в них нет; здесь они есть у всех сразу.
-            "--append-system-prompt", plain_russian.as_paragraph(),
+            "--append-system-prompt", plain_russian.text(),
             *workspace_access(), "--dangerously-skip-permissions",
             "--setting-sources", "project", *extra,
         ]
@@ -572,10 +570,14 @@ def claude_command(model: str, entry: str | None, extra: list[str]) -> list[str]
 
 
 def codex_command(entry: str, extra: list[str]) -> list[str]:
+    # `-c` читает значение как TOML; строка JSON — допустимая строка TOML.
+    # Codex ставит её первым developer-сообщением сессии (проверено
+    # `codex debug prompt-input` на 0.175, 21.12.2026).
+    style = "developer_instructions=" + json.dumps(plain_russian.text(), ensure_ascii=False)
     common = [
         CODEX_BIN, "--ask-for-approval", "never", "--sandbox", "danger-full-access",
         "--model", CODEX_MODEL, "-c", f"model_reasoning_effort={CODEX_EFFORT}",
-        "-C", str(HOME), *workspace_access(),
+        "-c", style, "-C", str(HOME), *workspace_access(),
     ]
     if entry == "print":
         return [*common, "exec", "--ephemeral", "--skip-git-repo-check", "-"]
@@ -760,13 +762,8 @@ def main(argv: list[str] | None = None) -> int:
         print(notice, file=sys.stderr)
         os.execvpe(CODEX_BIN, command, os.environ)
         return 127
-    # Те же правила языка, что Claude получает флагом `--append-system-prompt`.
-    # У `codex exec` такого флага нет, а промпт он читает со stdin, поэтому
-    # правила встают перед ним. Перед, а не после: контракт составителя требует
-    # сначала выбрать типизированный результат, а последующий приказ мог бы
-    # заставить модель дописать к уже готовому конверту свой абзац.
     completed = subprocess.run(
-        command, input=f"{plain_russian.as_paragraph()}\n\n{sys.stdin.read()}",
+        command, input=sys.stdin.read(),
         text=True, capture_output=True,
         cwd=HOME, env=os.environ, check=False,
     )

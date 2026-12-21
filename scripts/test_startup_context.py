@@ -131,7 +131,7 @@ current bet
                     returncode=1, stdout="", stderr="fixture refusal")) as run, \
                 redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             self.assertEqual(router.main(["--entry", "print"]), 1)
-        self.assertEqual(run.call_args.kwargs["input"], router.plain_russian.as_paragraph() + "\n\n" + prompt)
+        self.assertEqual(run.call_args.kwargs["input"], prompt)
         self.assertIn(startup.render(value), run.call_args.kwargs["input"])
         self.assertEqual(run.call_args.args[0][-1], "-")
 
@@ -270,7 +270,7 @@ class HardInputBounds(unittest.TestCase):
         self.assertGreater(len(text.encode()), 100)
         with self.assertRaises(startup.InputLimitError):
             startup.require_size(text, 99, "test")
-        language = startup.claude_product_owner.plain_russian.as_paragraph() + "\n\n"
+        language = startup.claude_product_owner.plain_russian.text() + "\n\n"
         with mock.patch.object(startup, "MAX_PROMPT_CHARS", len(language) + 100):
             self.assertEqual(startup.checked_prompt(text), text)
             with self.assertRaises(startup.InputLimitError):
@@ -284,7 +284,7 @@ class HardInputBounds(unittest.TestCase):
                                   [{"at": "2026-01-01", "event_id": huge,
                                     "subject": huge, "excerpt": huge}],
                                   startup.render(self.bounded()))
-        self.assertLessEqual(len(text) + len(thread_tick.plain_russian.as_paragraph()) + 2,
+        self.assertLessEqual(len(text) + len(startup.claude_product_owner.plain_russian.text()) + 2,
                              startup.MAX_PROMPT_CHARS)
         self.assertIn("state/threads/demo.json#/check/events", text)
         self.assertIn("state/threads/demo.json#/check/reasons", text)

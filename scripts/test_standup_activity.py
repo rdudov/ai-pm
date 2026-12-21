@@ -418,6 +418,9 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     for i in range(5): value['rows'][i]['outcome_ids'] = [previous[i]['id']]
     value['plans'] = [{'product':'Следующая проверка', 'action':'Проверить иной вариант', 'result':'Сравнение', 'deadline':'Завтра'}]
     value['rows'][0]['plan_indexes'] = [0]
+    # The unreadable regular job is news the composer must tell in its words.
+    value['extras'] = ['Журнал копии кода не читается; выясняю, работает ли она.']
+    value['quiet'] = False
     ledger_path = runtime[0] / 'outbound.json'
     monkeypatch.setattr(outbound, 'LEDGER', ledger_path)
     with outbound.Ledger() as ledger:

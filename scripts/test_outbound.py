@@ -21,7 +21,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import outbound
 import daily_standup as daily
-import plain_russian
 import process_map_state as pms
 import product_goal
 import thread_state
@@ -496,18 +495,6 @@ class ComposerSelectsBeforeText(unittest.TestCase):
         self.assertEqual(journal["kind"], "composer_failure")
         self.assertEqual(journal["raw_response"], "Готовый текст без конверта")
 
-    def test_idle_fallback_uses_gmail_delivery_with_the_observed_reason(self):
-        report = {"ready_to_start": [{"id": 1280}], "decided_not_done": [],
-                  "can_pick_up": []}
-        with mock.patch.object(tick, "deliver", return_value={"delivered": True}) as send:
-            receipt = tick.deliver_idle(
-                "process", "Контур", report,
-                [{"text": "не найден живой прогон"}], AT)
-        self.assertTrue(receipt["delivered"])
-        args = send.call_args.args
-        self.assertEqual(args[:2], ("process", "idle"))
-        self.assertIn("не найден живой прогон", args[3])
-
     def test_prompt_selects_or_stays_silent_before_writing(self):
         text = tick.prompt({"title": "Контур", "live_runs": [],
                             "ready_to_start": [], "decided_not_done": [],
@@ -517,26 +504,6 @@ class ComposerSelectsBeforeText(unittest.TestCase):
         self.assertIn("CLI-диалоге не", text)
         self.assertNotIn("ПОВОД: вопрос", text)
         self.assertNotIn("ВОПРОС: да|нет", text)
-
-    def test_the_same_contract_asks_every_letter_to_stand_on_its_own(self):
-        text = tick.verdict_block()
-        self.assertNotIn("обычный отчёт остаётся коротким", text)
-        self.assertIn("любое письмо самодостаточно", text)
-        self.assertIn("Над чем работаем", text)
-        self.assertIn("номер задачи", text)
-        self.assertIn("верни ровно `SILENT`", text)
-
-    def test_a_letter_separates_the_current_user_change_from_future_work(self):
-        text = " ".join(tick.verdict_block().split())
-        self.assertIn("что уже изменилось для пользователя сейчас", text)
-        self.assertIn("в работающем продукте пока ничего не изменилось", text)
-        self.assertIn("будущую установку или проверку назови отдельно", text)
-
-    def test_a_letter_says_in_plain_words_what_it_wants_from_the_reader(self):
-        text = tick.verdict_block()
-        self.assertIn("что нужно от пользователя", text)
-        self.assertIn("«От вас ничего не требуется»", text)
-        self.assertIn("Поле `kind` технического конверта", text)
 
     def test_late_russian_text_rules_are_gone(self):
         source = Path(outbound.__file__).read_text(encoding="utf-8")
@@ -670,15 +637,6 @@ class DirectDelivery(unittest.TestCase):
         mailed.assert_called_once()
         self.assertEqual(record["channel"], "gmail")
         self.assertNotIn("telegram", record)
-
-    def test_idle_letter_keeps_the_existing_six_hour_bound(self):
-        entry = {"letters": [{"at": AT.isoformat(), "kind": "idle"}]}
-        self.assertFalse(outbound.kind_due(
-            entry, "idle", AT + timedelta(hours=5, minutes=59),
-            outbound.IDLE_LETTER_SECONDS))
-        self.assertTrue(outbound.kind_due(
-            entry, "idle", AT + timedelta(hours=6),
-            outbound.IDLE_LETTER_SECONDS))
 
     def test_journal_records_event_identity_and_channel(self):
         with tempfile.TemporaryDirectory() as home:

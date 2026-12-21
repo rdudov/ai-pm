@@ -40,7 +40,10 @@ MAX_POST_CURSOR_BYTES = 0
 # for the runtime's instructions/tools below the observed 1 Mi-character limit.
 MAX_PACKET_CHARS = 480_000
 MAX_PROMPT_CHARS = 600_000
-MAX_EVENT_BASE_CHARS = 16_000
+# 16 000 until 21.12.2026. The shared style text then moved out of AGENTS.md
+# into a skill of its own, with reasons and examples (about 5 000 characters
+# instead of 900), and it reaches every wake beside the loaded AGENTS.md.
+MAX_EVENT_BASE_CHARS = 24_000
 SECTION_CHARS = {
     "portfolio_plan": 80_000, "product_snapshots": 80_000,
     "thread_states": 60_000, "model_budgets": 10_000,
@@ -162,13 +165,14 @@ def bounded_packet(value: dict, current_thread: str | None = None,
 
 
 def checked_prompt(text: str, event_base: str | None = None) -> str:
-    # The router prepends this exact language paragraph before codex exec.
+    # The router hands the style text to the model beside every prompt.
+    style = claude_product_owner.plain_russian.text()
     if event_base is not None:
         rules = (claude_product_owner.HOME / "AGENTS.md").read_text(encoding="utf-8")
-        require_size(rules + claude_product_owner.plain_russian.as_paragraph() + "\n\n" + event_base,
-                     MAX_EVENT_BASE_CHARS, "event base including loaded AGENTS and language")
-    require_size(claude_product_owner.plain_russian.as_paragraph() + "\n\n" + text,
-                 MAX_PROMPT_CHARS, "complete prompt including language wrapper")
+        require_size(rules + style + "\n\n" + event_base,
+                     MAX_EVENT_BASE_CHARS, "event base including loaded AGENTS and style")
+    require_size(style + "\n\n" + text,
+                 MAX_PROMPT_CHARS, "complete prompt including the style text")
     return text
 
 
