@@ -889,6 +889,9 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
     """Send one already-routed Gmail message and receipt its exact event."""
     if daily_edition is not None and kind != "daily":
         raise ValueError("Only daily delivery can persist a daily edition")
+    if daily_edition is not None and "body" not in daily_edition:
+        # A letter the model wrote (the partial standup) keeps the text it sent.
+        daily_edition = {**daily_edition, "body": body}
     if (kind == "reply") != bool(reply_to_message_id):
         raise ValueError("kind='reply' and reply_to_message_id must be supplied together")
     if event_id is None:
@@ -958,6 +961,10 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
                   "reply_to_message_id": reply_to_message_id,
                   "decision_owner": selected_by,
                   "composer_selected": selected_by == "composer"}
+        if delivered:
+            # `at` is the moment the attempt began; the standup deadline is
+            # judged by the letter's own time.
+            record["sent_at"] = datetime.now(timezone.utc).isoformat()
         if daily_edition is not None and action == "send":
             record["daily_edition"] = entry["daily_editions"][-1]
         if event_aliases:

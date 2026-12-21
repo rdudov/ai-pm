@@ -435,9 +435,13 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
               'regular_jobs':[{'title':'Копия кода', 'state':'unknown'}]}
     snapshots = []
 
-    def collect_packet(moment, *, snapshot):
+    # The day's window ends at the collection hour; here that is NOW itself.
+    monkeypatch.setattr(daily, 'COLLECT_AT', NOW.astimezone(daily.DAY_ZONE).time())
+
+    def collect_packet(moment, *, snapshot, start=None):
+        assert moment == NOW and start == NOW - timedelta(hours=24)
         snapshots.append(snapshot)
-        return {**packet, 'daily_activity': activity.collect(moment, 'UTC', snapshot=snapshot)}
+        return {**packet, 'daily_activity': activity.collect(moment, 'UTC', snapshot=snapshot, start=start)}
 
     def compose_after_replacement(*args, input, **kwargs):
         assert f'--snapshot "{snapshots[0]}" --source' in input
@@ -466,7 +470,7 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     assert 'вопросов' not in str(msg['Subject'])
     for kind in ('plain','html'):
         body = msg.get_body(preferencelist=(kind,)).get_content()
-        assert 'В работе' in body and 'За сутки:' not in body
+        assert 'По продуктам' in body and 'За сутки:' not in body
         assert 'Итоги прежнего плана' not in body
         assert 'следующих шагов 1' in body
         assert 'новое' not in body
@@ -480,8 +484,8 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     assert len(actual['composition']['rows']) == 20
     assert actual['html'].count('<table') == 1
     assert actual['html'].count('<tr>') == 21
-    assert daily.table_rows(actual['composition'])[0][2] == 'Проверить иной вариант → Сравнение'
-    assert daily.table_rows(actual['composition'])[-1][2:] == ['—', '—']
+    assert daily.table_rows(actual['composition'])[0]['cells'][3] == 'Проверить иной вариант → Сравнение'
+    assert daily.table_rows(actual['composition'])[-1]['cells'][3:] == ['—', '—']
 
 
 @pytest.mark.parametrize('bad', ['separate', 'blank', 'placeholder', 'too_long', 'line_break', 'unlinked', 'summary',
@@ -573,8 +577,9 @@ def test_prior_result_without_future_action_stays_in_yesterday_column():
     for body in (daily.render_plain(value), daily.render_html(value)):
         assert 'Итоги прежнего плана' not in body
         assert body.count('Итог закрыт') == 1
-        assert 'В работе' in body
-    assert daily.table_rows(value) == [['Законченная проверка', '✓ Итог закрыт', '—', '—']]
+        assert 'По продуктам' in body
+    assert daily.table_rows(value) == [{'product': 'Прочее', 'cells':
+        ['Законченная проверка', '✓ Итог закрыт', '—', '—', '—']}]
 
 
 def test_manual_product_check_without_run_receipt_or_root_touch_is_candidate(runtime):
@@ -724,7 +729,7 @@ def test_distinct_takeaways_share_a_cell_and_intermediate_stage_requires_same_ro
     row = value['rows'][0]
     row['result_ids'].append('1/2')
     daily.validate_composition(value, [], inventory)
-    assert daily.table_rows(value)[0][1].endswith(second['takeaway'])
+    assert daily.table_rows(value)[0]['cells'][2].endswith(second['takeaway'])
     for render in (daily.render_plain, daily.render_html):
         assert second['takeaway'] in render(value)
     second.pop('takeaway')
@@ -735,7 +740,7 @@ def test_distinct_takeaways_share_a_cell_and_intermediate_stage_requires_same_ro
         daily.validate_composition(value, [], inventory)
     second['stage_of'] = '1/1'
     daily.validate_composition(value, [], inventory)
-    assert daily.table_rows(value)[0][1] == value['activity_assessments'][0]['results'][0]['takeaway']
+    assert daily.table_rows(value)[0]['cells'][2] == value['activity_assessments'][0]['results'][0]['takeaway']
     row['result_ids'][1] = '1/1'
     with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
         activity.validate(value,inventory)
@@ -751,10 +756,11 @@ def test_prior_outcome_is_visible_unless_it_links_to_a_covering_takeaway(runtime
     row['outcome_ids'] = ['prior']
     value['outcomes'] = [{'id': 'prior', 'status': 'получилось', 'detail': takeaway}]
     daily.validate_composition(value, previous, inventory)
-    assert daily.table_rows(value)[0][1] == f'{takeaway}; ✓ {takeaway}'
+    # The promise's own outcome is «Из плана»; an unmatched result is «Сверх плана».
+    assert daily.table_rows(value)[0]['cells'][1:3] == [f'✓ {takeaway}', takeaway]
     row['outcome_in_results'] = {'prior': '1/1'}
     daily.validate_composition(value, previous, inventory)
-    assert daily.table_rows(value)[0][1] == takeaway
+    assert daily.table_rows(value)[0]['cells'][1:3] == [takeaway, '—']
     row['outcome_in_results'] = {'prior': 'foreign/1'}
     with pytest.raises(ValueError, match='Совпавшее обещание'):
         daily.validate_composition(value, previous, inventory)

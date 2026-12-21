@@ -10,11 +10,13 @@ import stat
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from email import policy
 from email.message import EmailMessage
 from html import escape
 from pathlib import Path
+from time import monotonic
+from typing import Callable
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -27,13 +29,85 @@ import standup_activity  # noqa: E402
 HOME = Path(__file__).resolve().parents[1]
 ROUTER = HOME / "scripts" / "claude_product_owner.py"
 LOCAL_ZONE = ZoneInfo(os.environ.get("PRODUCT_OWNER_TIMEZONE", "Europe/Amsterdam"))
-SEND_HOUR = 8
+# The owner reads the standup by Moscow time and asked for it by 10:30 by the
+# letter's own time. Collection starts at 08:00; that instant is also the end of
+# the day's window for every attempt of that date, and the window starts where
+# the last complete edition ended, so neither a retry nor a partial edition
+# loses hours (19.12.2026 lost 14:20–18:40 to a window that moved with the retry).
+DAY_ZONE = ZoneInfo("Europe/Moscow")
+COLLECT_AT = time(8, 0)
+DEADLINE = time(10, 30)
+# Kept free before the deadline for the partial edition: one letter from the
+# model (thread_tick.LETTER_TIMEOUT is 600 s) and the send.
+PARTIAL_RESERVE = timedelta(minutes=12)
+# A full composition is not started with less time than this before the reserve.
+MIN_COMPOSE = timedelta(minutes=10)
+# systemd stops a tick after TimeoutStartSec=1900 (the installed
+# product-thread@.service; 16.12.2026 lost a whole attempt that way). The
+# standup's model calls end within this budget; the next tick, 20 minutes
+# later, retries, and the partial edition still fits in the tick that writes it.
+TICK_BUDGET = timedelta(seconds=1500)
+TICK_LIMIT = timedelta(seconds=1840)
 MODEL_TIMEOUT = 1800
+SHADOW_TIMEOUT = 900
 MAX_COMPOSITION_BYTES = 16 * 1024 * 1024
-FAILURE_RETRY_SECONDS = 3600
+OTHER_PRODUCT = "Прочее"
+SHADOW_SKILL = HOME / ".agents" / "skills" / "daily-standup" / "SKILL.md"
 
 
-def source_packet(moment: datetime, *, snapshot: Path | None = None) -> dict:
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def day_bounds(day: date) -> tuple[datetime, datetime]:
+    """The fixed end of the day's window (and first attempt) and the letter deadline."""
+    return (datetime.combine(day, COLLECT_AT, DAY_ZONE).astimezone(timezone.utc),
+            datetime.combine(day, DEADLINE, DAY_ZONE).astimezone(timezone.utc))
+
+
+def edition_day(edition: dict) -> date | None:
+    try:
+        return date.fromisoformat(str(edition.get("event_id", "")).split(":")[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def window_start(day: date, cut: datetime) -> datetime:
+    """Where the last complete edition before this date stopped reading.
+
+    A partial edition carries the start it could not cover, so the next
+    complete edition reads from there.
+    """
+    with outbound.Ledger() as ledger:
+        editions = ledger.thread("portfolio").get("daily_editions", [])
+    for edition in reversed(editions):
+        known = edition_day(edition)
+        if known is not None and known >= day:
+            continue  # a correction of this same date
+        composition = edition.get("composition") or {}
+        bound = ((composition.get("activity_window") or {}).get("end")
+                 or composition.get("uncovered_since"))
+        if bound:
+            start = standup_activity.instant(bound)
+            if start < cut:
+                return start
+        break
+    return cut - timedelta(hours=24)
+
+
+def product_names() -> list[str]:
+    """The product table of the task system (products.json), in its own order."""
+    path = product_memory.tasks_repo() / "products.json"
+    try:
+        products = json.loads(path.read_text(encoding="utf-8"))["products"]
+        return [str(item["name"]) for item in products]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"[daily] таблица продуктов не прочитана ({path}): {error}", file=sys.stderr)
+        return []
+
+
+def source_packet(moment: datetime, *, snapshot: Path | None = None,
+                  start: datetime | None = None) -> dict:
     value = startup_context.packet()
     with outbound.Ledger() as ledger:
         recent = [letter for entry in ledger.data.get("threads", {}).values()
@@ -47,7 +121,9 @@ def source_packet(moment: datetime, *, snapshot: Path | None = None) -> dict:
               "threads": value.pop("thread_states"), **value,
               "wake_health": wake_health(),
               "regular_jobs": regular_jobs.collect(moment),
-              "daily_activity": standup_activity.collect(moment, str(LOCAL_ZONE), snapshot=snapshot),
+              "daily_activity": standup_activity.collect(moment, str(DAY_ZONE), snapshot=snapshot,
+                                                         start=start),
+              "products": product_names(),
               "recent_letters": startup_context.fit(
                   recent, startup_context.reference(recent, str(outbound.LEDGER)),
                   20_000, "daily recent letters")}
@@ -220,7 +296,7 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 "outcomes":[{{"id":"прежний id","status":"получилось|частично|перенесено|снято",
 "detail":"краткий итог","deadline":"при переносе — когда","approach":"другой путь"}}],
 "plans":[{{"product":"предмет работы без внутренних номеров","action":"действие","result":"результат","deadline":"срок"}}],
-"rows":[{{"work":"предмет работы без внутренних номеров",
+"rows":[{{"product":"точное имя из products или «Прочее»","work":"предмет работы без внутренних номеров",
 "outcome_ids":["связанные прежние обещания"],"plan_indexes":[0],
 "direction":"ключ действующего направления из daily_activity.directions",
 "task_ids":["id задач этих результатов"],"result_ids":["id подтверждённых исходов"],
@@ -230,12 +306,15 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 "evidence":[{{"source":"точный адрес из sources основания","quote":"дословный фрагмент первичного источника"}}],
 "results":[{{"id":"id основания/порядковый номер","at":"ISO8601 с зоной",
 "finding":"внутренний вывод по действию и результату","evidence_indexes":[0],
-"takeaway":"краткий вывод для ячейки Вчера"}}]}}],
+"takeaway":"краткий вывод для ячейки Из плана или Сверх плана"}}]}}],
 "extras":["важная новость"],"removed":[],"waiting":["понятное важное ожидание"],
 "waiting_count":0,"quiet":false,
 "questions":[{{"question":"выбор","recommendation":"совет","tradeoff":"цена"}}]}}
-Порядок: загрузка, вопросы, главное (до трёх), единая таблица «В работе»,
-ожидания и снятое. Колонки: Работа | Вчера | Сегодня → результат | Срок.
+Порядок: решения владельца (вопросы), главное (до трёх), таблица по продуктам,
+ожидания и снятое. Колонки: Работа | Из плана | Сверх плана | Дальше → результат | Срок.
+Каждая строка относится к одному продукту: rows.product — точное имя из products
+(таблица продуктов системы задач), работа вне них — «Прочее». Строки программа
+сгруппирует по продуктам, продукты без строк перечислит одной строкой «Без изменений».
 Каждый прежний id получает один outcomes. Каждый неснятый итог привяжи один раз
 в rows.outcome_ids, каждый шаг — в rows.plan_indexes. Массивы могут быть пустыми.
 У строки без подтверждённых исходов опусти direction, task_ids и result_ids.
@@ -276,7 +355,8 @@ python3 scripts/standup_activity.py{snapshot_option} --source 'точный ад
 датировку и конкретный вывод. result требует непустой results, даже если
 каждый найденный исход повторяется. У остальных dispositions results:[].
 Для каждого результата нужно датированное действие И его конкретный итог в общем окне
-daily_activity.window (начало открыто, конец включён; это24часа, не дата создания).
+daily_activity.window (начало открыто, конец включён; это сутки выпуска от конца
+прошлого полного выпуска до 08:00 МСК, не дата создания).
 Отрицательный опыт, частичный результат, проверка/установка продакта, доставка,
 давняя или дочерняя задача, остановка после работы и работа без прогона тоже могут
 дать результат. Событие прогона само по себе этого не доказывает. at — точное время
@@ -325,10 +405,11 @@ takeaway в той же строке, если исход лишь этап то
 от запуска, задержку данных от нуля и ожидание от сделанного. Детали оставь
 в finding и evidence. Если вывод относится к промежуточному состоянию, обозначь
 время или этап. takeaway не содержит внутренних номеров, путей и служебных деталей.
-В «Вчера» программа соединит takeaway по порядку result_ids через «; ».
+Программа соединит takeaway по порядку result_ids через «; »: итог, указанный в
+outcome_in_results, пойдёт в «Из плана», остальные — в «Сверх плана».
 Отдельного summary нет. Дела одной задачи могут занять разные строки. Краткие
 связанные выводы могут стоять в одной строке, если ячейка укладывается в 90 знаков.
-Сопоставь работу с прежним обещанием и следующим шагом по смыслу. В «Вчера»
+Сопоставь работу с прежним обещанием и следующим шагом по смыслу. В «Из плана»
 добавляются исходы связанных обещаний из outcomes со знаками ✓, ◐, →.
 Если весь существенный итог обещания, включая срок и подход при переносе,
 уже выражен в одном takeaway этой строки, укажи эту пару в outcome_in_results.
@@ -453,7 +534,24 @@ def composition_request(request: str, path: Path) -> tuple[str, str]:
     return attempt_id, startup_context.checked_prompt(handoff + request)
 
 
-def compose(packet: dict, local_date: str, *, snapshot: Path | None = None) -> dict:
+def tick_clock(moment: datetime) -> Callable[[], datetime]:
+    """The tick's moment plus the time spent since, for every deadline check."""
+    began = monotonic()
+    return lambda: moment + timedelta(seconds=monotonic() - began)
+
+
+def model_timeout(until: datetime | None, clock: Callable[[], datetime] = now) -> float:
+    """Never let one model call run past the time kept for the partial edition."""
+    if until is None:
+        return MODEL_TIMEOUT
+    left = (until - clock()).total_seconds()
+    if left < 60:
+        raise subprocess.TimeoutExpired("daily standup", 0)
+    return min(MODEL_TIMEOUT, left)
+
+
+def compose(packet: dict, local_date: str, *, snapshot: Path | None = None,
+            until: datetime | None = None, clock: Callable[[], datetime] = now) -> dict:
     original = request = prompt(packet, local_date, snapshot=snapshot)
     for attempt in range(2):
         with tempfile.TemporaryDirectory(prefix="daily-standup-") as directory:
@@ -462,7 +560,7 @@ def compose(packet: dict, local_date: str, *, snapshot: Path | None = None) -> d
             result = subprocess.run(
                 [str(ROUTER), "--entry", "print"], input=model_input, text=True,
                 capture_output=True, cwd=HOME, env={**os.environ, "IS_SANDBOX": "1"},
-                timeout=MODEL_TIMEOUT, check=False)
+                timeout=model_timeout(until, clock), check=False)
             if result.returncode != 0:
                 import thread_tick
                 raise RuntimeError(thread_tick.engine_failure(result, "daily"))
@@ -500,6 +598,15 @@ def check_job_news(data: dict, packet: dict) -> None:
                          "новость Главного; тихий выпуск его скрывает")
 
 
+def place_products(data: dict, products: list[str]) -> None:
+    """A row without a known product goes under «Прочее»; a rebuild for it
+    would cost half an hour of the time before the deadline."""
+    data["products"] = products
+    for row in data["rows"]:
+        if row.get("product") not in products:
+            row["product"] = OTHER_PRODUCT
+
+
 # Preserve sentence punctuation supplied by the composer.
 SENTENCE_END = (".", "!", "?", "…", ":")
 
@@ -513,29 +620,55 @@ def ends_sentence(text: str) -> str:
 STATUS_MARKS = {"получилось": "✓", "частично": "◐", "перенесено": "→"}
 
 
-def table_rows(data: dict) -> list[list[str]]:
+COLUMNS = ("Работа", "Из плана", "Сверх плана", "Дальше → результат", "Срок")
+
+
+def table_rows(data: dict) -> list[dict]:
+    """Each row's product and five cells: what came of yesterday's plan, what
+    was done beyond it, and what is next."""
     outcomes = {row["id"]: row for row in data["outcomes"]}
     results = {result["id"]: result for assessment in data.get("activity_assessments", [])
                for result in assessment.get("results", [])}
     rows = []
     for row in data["rows"]:
+        if "from_plan" in row:
+            # The shadow short variant writes its cells directly.
+            cells = [row["work"], row["from_plan"], row["extra"], row["next"], row["deadline"]]
+            rows.append({"product": row.get("product", OTHER_PRODUCT),
+                         "cells": [cell.strip() or "—" for cell in cells]})
+            continue
         if "summary" in row:
             # Saved editions from before the takeaways were rendered directly.
-            yesterday = row["summary"]
+            planned, extra = [], [row["summary"]]
         else:
-            takeaways = [results[key]["takeaway"] for key in row.get("result_ids", [])
-                         if "stage_of" not in results[key]]
-            promise_details = [
+            matched = set(row.get("outcome_in_results", {}).values())
+            visible = [key for key in row.get("result_ids", []) if "stage_of" not in results[key]]
+            planned = [results[key]["takeaway"] for key in visible if key in matched]
+            extra = [results[key]["takeaway"] for key in visible if key not in matched]
+            planned += [
                 f"{STATUS_MARKS[outcomes[key]['status']]} {outcomes[key]['detail']}" +
                 (f"; {outcomes[key]['deadline']}; {outcomes[key]['approach']}"
                  if outcomes[key]['status'] == 'перенесено' else '')
                 for key in row["outcome_ids"] if key not in row.get("outcome_in_results", {})]
-            yesterday = "; ".join(takeaways + promise_details) or "—"
         plans = [data["plans"][index] for index in row["plan_indexes"]]
-        rows.append([row["work"], yesterday,
-                     "; ".join(f"{p['action']} → {p['result']}" for p in plans) or "—",
-                     "; ".join(p["deadline"] for p in plans) or "—"])
+        rows.append({"product": row.get("product", OTHER_PRODUCT), "cells": [
+            row["work"], "; ".join(planned) or "—", "; ".join(extra) or "—",
+            "; ".join(f"{p['action']} → {p['result']}" for p in plans) or "—",
+            "; ".join(p["deadline"] for p in plans) or "—"]})
     return rows
+
+
+def product_groups(data: dict) -> tuple[list[tuple[str, list[list[str]]]], list[str]]:
+    """Rows grouped by product in the product table's order, and the products
+    with nothing to report, which the letter names on one line."""
+    names = list(data.get("products") or [])
+    groups: dict[str, list[list[str]]] = {}
+    for row in table_rows(data):
+        groups.setdefault(row["product"], []).append(row["cells"])
+    order = [name for name in names if name in groups]
+    order += [name for name in groups if name not in names and name != OTHER_PRODUCT]
+    order += [OTHER_PRODUCT] if OTHER_PRODUCT in groups else []
+    return [(name, groups[name]) for name in order], [name for name in names if name not in groups]
 
 
 def removed_rows(data: dict) -> list[str]:
@@ -582,7 +715,7 @@ def validate_compact(data: dict) -> None:
         if not isinstance(row.get("work"), str) or not row["work"].strip():
             raise ValueError("Строка требует название работы")
         if "summary" in row and (not isinstance(row["summary"], str) or row["summary"].strip() in {"", "—"}):
-            raise ValueError("Нужен краткий итог подтверждённой работы в ячейке «Вчера»")
+            raise ValueError("Нужен краткий итог подтверждённой работы в строке")
         if not result_ids and any(key in row for key in ("summary", "direction", "task_ids", "outcome_in_results")):
             raise ValueError("Краткий итог требует подтверждённые результаты строки")
         actual += row["outcome_ids"]
@@ -593,7 +726,7 @@ def validate_compact(data: dict) -> None:
     if sorted(actual) != sorted(expected) or any(type(x) is not int for x in indexes) or sorted(indexes) != list(range(len(data["plans"]))):
         raise ValueError("Каждый итог и новый шаг должны быть видимы ровно один раз")
     for row in table_rows(data):
-        for cell in row:
+        for cell in row["cells"]:
             bounded(cell, 90)
     if data["quiet"] and (data["extras"] or data["questions"] or removed_rows(data)
                           or any(x["status"] != "перенесено" for x in data["outcomes"])):
@@ -622,31 +755,38 @@ def plan_snapshot_line(data: dict) -> str:
     return ""
 
 
+def unchanged_line(unchanged: list[str]) -> str:
+    return "Без изменений: " + ", ".join(unchanged) + "." if unchanged else ""
+
+
 def render_plain(data: dict) -> str:
     waiting = waiting_items(data)
     waits = ["", "Ждём событий"] + [f"- {x}" for x in waiting] if waiting else []
     if data.get("quiet"):
         return '\n'.join([quiet_line(data)] + waits)
-    parts = [load_line(data)]
-    if data.get("refusal"):
-        parts += [data["intro"]]
+    parts = []
     if data['questions']:
-        parts += ["", "Нужно от вас"] + [
+        parts += ["Нужно от вас"] + [
             f"{i}. {q['question']} Рекомендую: {q['recommendation']} Цена: {q['tradeoff']}"
-            for i, q in enumerate(data['questions'], 1)]
+            for i, q in enumerate(data['questions'], 1)] + [""]
     if data['extras']:
-        parts += ["", "Главное"] + [f"- {x}" for x in data['extras']]
-    rows = table_rows(data)
-    if rows:
-        parts += ["", "В работе"]
+        parts += ["Главное"] + [f"- {x}" for x in data['extras']] + [""]
+    groups, unchanged = product_groups(data)
+    if groups:
+        parts.append("По продуктам")
         if snapshot_line := plan_snapshot_line(data):
             parts.append(snapshot_line)
-        parts.append("Работа | Вчера | Сегодня → результат | Срок")
-        parts += [' | '.join(row) for row in rows]
+        parts.append(" | ".join(COLUMNS))
+        for product, rows in groups:
+            parts += [f"[{product}]"] + [" | ".join(cells) for cells in rows]
+    if unchanged:
+        parts.append(unchanged_line(unchanged))
     parts += waits
     if removed_rows(data):
         parts += ["", "Снято: " + "; ".join(removed_rows(data))]
-    return '\n'.join(parts)
+    if "waiting_count" in data:
+        parts += ["", load_line(data)]
+    return '\n'.join(parts).strip("\n")
 
 
 def render_html(data: dict) -> str:
@@ -656,27 +796,32 @@ def render_html(data: dict) -> str:
     if data.get("quiet"):
         content = f"<p>{escape(quiet_line(data))}</p>" + waits
     else:
-        content = f"<p>{escape(load_line(data))}</p>"
-        if data.get("refusal"):
-            content += f"<p>{escape(data['intro'])}</p>"
+        content = ""
         if data['questions']:
             content += '<h2>Нужно от вас</h2><ol>' + ''.join(
                 f"<li>{escape(q['question'])} Рекомендую: {escape(q['recommendation'])} Цена: {escape(q['tradeoff'])}</li>"
                 for q in data['questions']) + '</ol>'
         if data['extras']:
             content += '<h2>Главное</h2><ul>' + ''.join(f'<li>{escape(x)}</li>' for x in data['extras']) + '</ul>'
-        rows = table_rows(data)
-        if rows:
-            content += '<h2>В работе</h2>'
+        groups, unchanged = product_groups(data)
+        if groups:
+            content += '<h2>По продуктам</h2>'
             if snapshot_line := plan_snapshot_line(data):
                 content += f'<p>{escape(snapshot_line)}</p>'
             content += '<table><thead><tr>' + ''.join(
-                f'<th>{x}</th>' for x in ('Работа', 'Вчера', 'Сегодня → результат', 'Срок')) + '</tr></thead><tbody>'
-            content += ''.join('<tr>' + ''.join(f'<td>{escape(cell)}</td>' for cell in row) + '</tr>' for row in rows)
+                f'<th>{x}</th>' for x in COLUMNS) + '</tr></thead><tbody>'
+            for product, rows in groups:
+                content += f'<tr class=product><td colspan={len(COLUMNS)}>{escape(product)}</td></tr>'
+                content += ''.join('<tr>' + ''.join(f'<td>{escape(cell)}</td>' for cell in cells)
+                                   + '</tr>' for cells in rows)
             content += '</tbody></table>'
+        if unchanged:
+            content += f'<p>{escape(unchanged_line(unchanged))}</p>'
         content += waits
         if removed_rows(data):
             content += '<p>Снято: ' + escape('; '.join(removed_rows(data))) + '</p>'
+        if "waiting_count" in data:
+            content += f"<p class=load>{escape(load_line(data))}</p>"
     return f"""<!doctype html><html lang=ru><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width, initial-scale=1">
 <style>body{{margin:0;color:#202124;font:16px/1.45 Arial,sans-serif}}
@@ -684,7 +829,9 @@ def render_html(data: dict) -> str:
 h1{{font-size:24px}}h2{{font-size:18px;margin:20px 0 8px}}li{{margin:6px 0}}
 table{{border-collapse:collapse;width:100%;table-layout:fixed;font-size:14px}}
 th,td{{text-align:left;vertical-align:top;border-bottom:1px solid #ddd;padding:8px 5px}}
-th:last-child,td:last-child{{width:14%}}
+th:last-child,td:last-child{{width:12%}}
+tr.product td{{font-weight:bold;background:#f3f4f6;width:auto}}
+.load{{color:#5f6368;font-size:14px}}
 @media(max-width:520px){{.card{{padding:10px}}table{{font-size:13px}}th,td{{padding:6px 3px}}}}
 </style></head><body><main class=card><h1>Оперативка</h1>{content}</main></body></html>"""
 
@@ -701,26 +848,31 @@ def raw_message(to: str, subject: str, plain: str, html: str) -> bytes:
 def sent_today(moment: datetime) -> bool:
     with outbound.Ledger() as ledger:
         last = outbound.last_of_kind(ledger.thread("portfolio"), "daily")
-    return bool(last and last.astimezone(LOCAL_ZONE).date() == moment.astimezone(LOCAL_ZONE).date())
+    return bool(last and last.astimezone(DAY_ZONE).date() == moment.astimezone(DAY_ZONE).date())
 
 
 def maybe_send(moment: datetime | None = None, force: bool = False,
                previous: dict | None = None, legacy_path: Path | None = None) -> dict:
-    moment = moment or datetime.now(timezone.utc)
-    local = moment.astimezone(LOCAL_ZONE)
+    moment = moment or now()
+    clock = tick_clock(moment)
+    local = moment.astimezone(DAY_ZONE)
+    day = local.date()
+    cut, deadline = day_bounds(day)
+    compose_until = deadline - PARTIAL_RESERVE
     # The CLI and process timer share the same current outcome. A standalone
     # forced attempt has no direction snapshot, but must still wake process.
     with outbound.Ledger() as ledger:
         latest = ledger.thread("portfolio").get("daily_standup")
     previous = latest if latest is not None else previous
     pending = previous if previous and previous.get("action") == "fail" else None
-    if not force and local.hour < SEND_HOUR:
+    if not force and moment < cut:
         if pending:
             return {**pending, "deferred": True}
-        return {"action": "skip", "reason": "before the 08:00 local timer firing"}
-    event_id = f"daily:{local.date().isoformat()}"
+        return {"action": "skip", "reason": "before the 08:00 Moscow collection"}
+    event_id = f"daily:{day.isoformat()}"
     if sent_today(moment):
         if not force:
+            maybe_shadow(day)
             if pending:
                 return {**pending, "deferred": True}
             return {"action": "skip", "reason": "daily standup already sent today",
@@ -732,24 +884,21 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
             if outbound.event_delivered_anywhere(ledger.data, event_id):
                 return {"action": "skip", "reason": "daily correction already sent today",
                         "daily_delivered": True}
-    if not force and previous and previous.get("action") == "fail":
-        try:
-            failed_at = datetime.fromisoformat(str(previous["at"]))
-        except (KeyError, TypeError, ValueError):
-            failed_at = None
-        if failed_at and (moment - failed_at).total_seconds() < FAILURE_RETRY_SECONDS:
-            return {**previous, "deferred": True}
     import thread_tick
     if not (thread_tick.MAIL_TO and thread_tick.MAIL_SCRIPT.is_file()
             and thread_tick.MAIL_PYTHON.is_file()):
         return record_failure(moment, "delivery",
                               "почтовая дверь недоступна — оперативка не собиралась")
-    failure = None
+    start = window_start(day, cut) if moment >= cut else None
+    if not force and clock() >= compose_until - MIN_COMPOSE:
+        # No time left for a full composition: the available part goes now.
+        return send_partial(moment, day, event_id, start, pending)
     stage = "sources"
     try:
         with tempfile.TemporaryDirectory(prefix="daily-standup-sources-") as directory:
             snapshot = Path(directory)
-            packet = source_packet(moment, snapshot=snapshot)
+            # A forced run before 08:00 reads up to its own moment.
+            packet = source_packet(cut if start else moment, snapshot=snapshot, start=start)
             packet["previous_editions"] = edition_context(previous_editions(legacy_path), snapshot=snapshot)
             verify_edition_sources(packet["previous_editions"], snapshot=snapshot)
             if mechanically_empty(packet) and not any(x.get("plans") for x in packet["previous_editions"][-1:]):
@@ -758,9 +907,11 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
                 return {"action": "skip", "reason": "all mechanical sources are empty"}
             startup_context.require_size(startup_context.render(packet), startup_context.MAX_PACKET_CHARS, "daily packet")
             stage = "composition"
-            data = compose(packet, local.date().isoformat(), snapshot=snapshot)
+            data = compose(packet, day.isoformat(), snapshot=snapshot, clock=clock,
+                           until=None if force else min(compose_until, moment + TICK_BUDGET))
             if packet.get("daily_activity") is not None:
                 data["activity_window"] = packet["daily_activity"]["window"]
+            place_products(data, packet.get("products", []))
             labels = {x["id"]: x["product"] for x in
                       (packet["previous_editions"][-1]["plans"] if packet["previous_editions"] else [])}
             for row in data["outcomes"]:
@@ -773,47 +924,311 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         reason = str(error) if isinstance(error, (startup_context.InputLimitError, RuntimeError)) else (
             "Не удалось прочитать источники; подробности — в журнале службы."
             if stage == "sources" or isinstance(error, standup_activity.SourceUnavailable) else
+            "Время сборки вышло к сроку." if isinstance(error, subprocess.TimeoutExpired) else
             "Модель не вернула готовую оперативку; подробности — в журнале службы.")
         failure = record_failure(moment, stage, reason, code=type(error).__name__)
-        # A failed composer cannot explain its own absence. Use the same daily
-        # channel, but never receipt a refusal as a delivered daily edition.
-        data = {"refusal": True, "intro": "Восстановить сборку оперативки. Оперативка не собрана: " + reason,
-                "plans": [], "outcomes": [], "extras": [],
-                "removed": [], "waiting": [], "questions": [], "rows": [],
-                "headline": "Восстановить сборку оперативки", "waiting_count": 0, "quiet": False}
-        try:
-            packet = {"wake_health": wake_health()}
-        except (startup_context.InputLimitError, OSError, ValueError, KeyError, TypeError):
-            packet = {}
+        # Before the deadline the next tick tries again and nothing is mailed:
+        # the letter «Восстановить сборку оперативки» is gone (owner, 21.12.2026).
+        # When no full attempt fits any more, the available part goes instead.
+        if (force or clock() < compose_until - MIN_COMPOSE
+                or clock() + timedelta(seconds=thread_tick.LETTER_TIMEOUT) > moment + TICK_LIMIT):
+            return failure
+        return send_partial(moment, day, event_id, start, failure)
     if packet.get("wake_health"):
-        # Persistent failures are waits, never completed work. Raw diagnostics
-        # belong only in the refusal; successful prose stays with the composer.
-        health_items = ["Ждём восстановления фоновых проверок."]
-        if failure:
-            health_items = []
-            for row in packet["wake_health"]:
-                detail = f"{row['product']}: восстановить фоновую проверку. Причина: {row['blocker']}"
-                health_items.append(ends_sentence(detail))
-        data["waiting"].extend(health_items)
+        # Persistent failures are waits, never completed work.
+        data["waiting"].append("Ждём восстановления фоновых проверок.")
     plain, html = render_plain(data), render_html(data)
     subject = f"Оперативка {local:%d.%m} — {data['headline']}"
     if data["questions"]:
         subject += f" — вопросы к вам ({len(data['questions'])})"
     delivery = thread_tick.deliver(
-        "portfolio", "daily_refusal" if failure else "daily", subject, plain, moment,
+        "portfolio", "daily", subject, plain, moment,
         raw_message=raw_message(thread_tick.MAIL_TO, subject, plain, html),
-        event_id=f"daily:{local.date().isoformat()}:refusal" if failure else event_id,
-        daily_edition=None if failure else {"composition": data, "plans": data["plans"],
-                                           "body": plain, "html": html,
-                                           "previous_event_id": (packet["previous_editions"][-1]["event_id"]
-                                                                 if packet["previous_editions"] else None)})
-    if failure:
-        return {**failure, "notice": delivery}
+        event_id=event_id,
+        daily_edition={"composition": data, "plans": data["plans"],
+                       "body": plain, "html": html,
+                       "previous_event_id": (packet["previous_editions"][-1]["event_id"]
+                                             if packet["previous_editions"] else None)})
     if delivery.get("action") == "fail":
         return record_failure(moment, "delivery", delivery["reason"])
     with outbound.Ledger() as ledger:
         ledger.thread("portfolio")["daily_standup"] = delivery
     return delivery
+
+
+GAP_CAUSES = {
+    "sources": "не прочитались исходные материалы суток",
+    "composition": "модель не собрала сверку суток",
+    "delivery": "письмо не ушло",
+}
+
+
+def send_partial(moment: datetime, day: date, event_id: str, start: datetime | None,
+                 failure: dict | None) -> dict:
+    """The available part of the edition by the deadline, with the gap named.
+
+    The model writes it from these facts under the common style text
+    (thread_tick.written_letter); when it cannot, the owner gets the one daily
+    model_failure_notice and the next tick asks again. Yesterday's plan is
+    carried unchanged so tomorrow's edition reconciles it, and the edition keeps
+    the start it could not cover, so tomorrow's window reads these hours too.
+    """
+    import thread_tick
+    try:
+        editions = previous_editions()
+    except ValueError:
+        editions = []
+    carried = editions[-1].get("plans", []) if editions else []
+    if failure and failure.get("code") == "TimeoutExpired":
+        cause = "сверка не успела собраться к сроку"
+    elif failure:
+        cause = GAP_CAUSES.get(failure.get("stage"), "сборка не удалась")
+    else:
+        cause = "сборка не успела начаться до срока"
+    next_day = day + timedelta(days=1)
+    facts = {
+        "оперативка_за": f"{day:%d.%m.%Y}",
+        "тема_начинается_с": f"Оперативка {day:%d.%m} — ",
+        "чего_не_хватает": "сверки результатов за сутки: что из вчерашнего плана получилось и что сделано сверх него",
+        "почему": cause,
+        "что_это_меняет": "итоги вчерашнего плана сегодня не подтверждены; план на сегодня остаётся вчерашним",
+        "когда_продакт_вернётся": (f"итоги этих суток войдут в оперативку {next_day:%d.%m}: её сверка начнётся с "
+                                   f"{start.astimezone(DAY_ZONE):%d.%m %H:%M} МСК" if start else
+                                   f"итоги этих суток войдут в оперативку {next_day:%d.%m}"),
+        "вчерашний_план": [{key: row.get(key) for key in ("product", "action", "result", "deadline")}
+                            for row in carried],
+    }
+    try:
+        news = job_news({"previous_editions": editions,
+                         "regular_jobs": regular_jobs.collect(moment)})
+        if news:
+            facts["сбои_регулярных_работ"] = news
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"[daily partial] регулярные работы не прочитаны: {error}", file=sys.stderr)
+    try:
+        if health := wake_health():
+            facts["фоновые_проверки_не_проснулись"] = [
+                f"{row['product']}: {row['blocker']}" for row in health]
+    except (startup_context.InputLimitError, OSError, ValueError, KeyError, TypeError):
+        pass
+    composition = {"partial": True, "gap": facts, "plans": carried,
+                   "uncovered_since": start.isoformat() if start else None}
+    delivery = thread_tick.written_letter(
+        "portfolio", "daily",
+        f"оперативка за {day:%d.%m} к сроку 10:30 собрана не целиком; это выпуск с тем, "
+        "что есть, и строкой о том, чего не хватает, что это меняет и когда продакт вернётся с остальным",
+        facts, moment, event_id=event_id, selected_by="daily_partial",
+        daily_edition={"composition": composition, "plans": carried,
+                       "previous_event_id": editions[-1]["event_id"] if editions else None})
+    if delivery.get("action") != "send":
+        return record_failure(moment, "partial", delivery.get("reason", "неполный выпуск не ушёл"))
+    delivery = {**delivery, "partial": True}
+    with outbound.Ledger() as ledger:
+        ledger.thread("portfolio")["daily_standup"] = delivery
+    return delivery
+
+
+# ---------------------------------------------------------------------------
+# The shadow short variant (stage 7 of the transition, seven mornings from
+# 22.12.2026). The first tick after the real letter (or the partial edition)
+# composes the same day's window again from cheap sources under the skill
+# `.agents/skills/daily-standup`, in its own tick budget, and keeps it beside
+# the real letter in state/standup-shadow/<date>.json. It is never mailed; the
+# comparison and the decision «repair or replace» read those files.
+# ---------------------------------------------------------------------------
+
+MAX_COMMITS_PER_REPOSITORY = 200
+
+
+def shadow_path(day: date) -> Path:
+    return outbound.LEDGER.parent / "standup-shadow" / f"{day.isoformat()}.json"
+
+
+def repository_commits(start: datetime, end: datetime) -> list[dict]:
+    """Commits of the window in every product repository and direction repository."""
+    import shlex
+    import socket
+    try:
+        table = json.loads((product_memory.tasks_repo() / "products.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        table = {"products": [], "hosts": {}}
+    here = socket.gethostname()
+    targets = {}
+    for item in table.get("products", []):
+        host = table.get("hosts", {}).get(item.get("host"), {})
+        ssh = None if here in host.get("hostnames", []) else host.get("ssh")
+        targets.setdefault((ssh, item["path"]), item["name"])
+    for name, config in product_memory.installation().get("threads", {}).items():
+        for path in config.get("repositories", []):
+            targets.setdefault((None, path), config.get("title", name))
+    argv = ["git", "-C", "", "log", "--all", "--no-merges", f"--since={start.isoformat()}",
+            f"--until={end.isoformat()}", f"--max-count={MAX_COMMITS_PER_REPOSITORY}",
+            "--format=%h%x09%cI%x09%s"]
+    result = []
+    for (ssh, path), label in sorted(targets.items(), key=lambda item: (item[0][0] or "", item[0][1])):
+        command = argv[:2] + [path] + argv[3:]
+        if ssh:
+            command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh,
+                       " ".join(shlex.quote(part) for part in command)]
+        try:
+            run = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            result.append({"repository": path, "product": label, "host": ssh or "mini-tv",
+                           "error": type(error).__name__})
+            continue
+        if run.returncode:
+            result.append({"repository": path, "product": label, "host": ssh or "mini-tv",
+                           "error": (run.stderr or "").strip()[-200:]})
+            continue
+        commits = [dict(zip(("sha", "at", "subject"), line.split("\t", 2)))
+                   for line in run.stdout.splitlines() if line.count("\t") >= 2]
+        if commits:
+            result.append({"repository": path, "product": label, "host": ssh or "mini-tv",
+                           "commits": commits})
+    return result
+
+
+def changed_tasks(start: datetime, end: datetime) -> list[dict]:
+    """Tasks whose task.md or status.json changed in the window: closed and open."""
+    import process_map_state
+    root = product_memory.tasks_repo()
+    result = []
+    for task in process_map_state.query_tasks(["--status", "all"], limit=None, strict=True):
+        directory = root / task["path"]
+        stamps = []
+        for name in ("task.md", "status.json"):
+            try:
+                stamps.append((directory / name).stat().st_mtime)
+            except OSError:
+                pass
+        if any(start.timestamp() < stamp <= end.timestamp() for stamp in stamps):
+            result.append({key: task.get(key) for key in
+                           ("id", "title", "status", "status_detail", "date", "projects")})
+    return result
+
+
+def shadow_sources(day: date, start: datetime, end: datetime) -> dict:
+    with outbound.Ledger() as ledger:
+        editions = ledger.thread("portfolio").get("daily_editions", [])
+    yesterday = next((e for e in reversed(editions)
+                      if (edition_day(e) or day) < day), None) or {}
+    return {
+        "window": {"start": start.astimezone(DAY_ZONE).isoformat(),
+                   "end": end.astimezone(DAY_ZONE).isoformat(), "interval": "(start,end]"},
+        "products": product_names(),
+        "previous_letter": yesterday.get("body", ""),
+        "previous_plan": [{key: row.get(key) for key in ("product", "action", "result", "deadline")}
+                          for row in yesterday.get("plans", [])],
+        "commits": repository_commits(start, end),
+        "tasks": changed_tasks(start, end),
+        "service_checks": regular_jobs.collect(end),
+    }
+
+
+def shadow_problems(data: dict, products: list[str]) -> list[str]:
+    """Contract checks for the shadow; recorded for the comparison, never retried."""
+    problems = []
+    for key in ("questions", "extras", "rows", "waiting"):
+        if not isinstance(data.get(key), list):
+            problems.append(f"нет списка {key}")
+            data[key] = []
+    if not isinstance(data.get("headline"), str):
+        problems.append("нет headline")
+        data["headline"] = ""
+    allowed = set(products) | {OTHER_PRODUCT}
+    clean = []
+    for row in data["rows"]:
+        fields = ("product", "work", "from_plan", "extra", "next", "deadline")
+        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in fields):
+            problems.append(f"строка не по форме: {str(row)[:90]}")
+            continue
+        if row["product"] not in allowed:
+            problems.append(f"продукт вне таблицы: {row['product']}")
+        for key in fields[1:]:
+            if len(row[key]) > 90 or "\n" in row[key]:
+                problems.append(f"ячейка длиннее 90 знаков или не в одну строку: {row[key][:90]}")
+        clean.append(row)
+    data["rows"] = clean
+    data["questions"] = [q for q in data["questions"] if isinstance(q, dict) and all(
+        isinstance(q.get(k), str) for k in ("question", "recommendation", "tradeoff"))]
+    data["extras"] = [x for x in data["extras"] if isinstance(x, str)]
+    data["waiting"] = [x for x in data["waiting"] if isinstance(x, str)]
+    if len(data["extras"]) > 3:
+        problems.append("Главное длиннее трёх пунктов")
+    return problems
+
+
+def first_object(text: str) -> dict:
+    decoder = json.JSONDecoder()
+    for index, character in enumerate(text):
+        if character == "{":
+            try:
+                value, _ = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                return value
+    raise ValueError("в ответе нет объекта JSON")
+
+
+def shadow(day: date) -> dict:
+    """Compose the short variant for `day` and keep it beside the real letter."""
+    cut, _ = day_bounds(day)
+    start = window_start(day, cut)
+    record = {"schema_version": 1, "day": day.isoformat(), "started_at": now().isoformat(),
+              "window": {"start": start.isoformat(), "end": cut.isoformat()}}
+    with outbound.Ledger() as ledger:
+        entry = ledger.thread("portfolio")
+        today = next((e for e in reversed(entry.get("daily_editions", []))
+                      if edition_day(e) == day), None)
+        journal = entry.get("daily_standup") or {}
+    if today:
+        record["main"] = {"event_id": today.get("event_id"), "message_id": today.get("message_id"),
+                          "sent_at": journal.get("sent_at") if journal.get("event_id") == today.get("event_id") else None,
+                          "partial": bool((today.get("composition") or {}).get("partial")),
+                          "body": today.get("body", "")}
+    path = shadow_path(day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Written first: a run systemd stops stays a record without finished_at
+    # and is not started again every 20 minutes.
+    product_memory._atomic_write(path, (json.dumps(record, ensure_ascii=False) + "\n").encode())
+    try:
+        sources = shadow_sources(day, start, cut)
+        record["sources"] = sources
+        request = (f"Составь короткую оперативку за {day:%d.%m.%Y} по навыку daily-standup: "
+                   f"прочитай {SHADOW_SKILL.relative_to(HOME)} и следуй ему. Источники суток ниже — "
+                   "это всё, других не открывай. Верни только JSON по форме навыка.\n\n"
+                   + json.dumps(sources, ensure_ascii=False, indent=1))
+        started = now()
+        result = subprocess.run(
+            [str(ROUTER), "--entry", "print"], input=startup_context.checked_prompt(request),
+            text=True, capture_output=True, cwd=HOME, env={**os.environ, "IS_SANDBOX": "1"},
+            timeout=SHADOW_TIMEOUT, check=False)
+        record["model_seconds"] = round((now() - started).total_seconds())
+        if result.returncode:
+            import thread_tick
+            raise RuntimeError(thread_tick.engine_failure(result, "daily shadow"))
+        data = first_object(result.stdout or "")
+        record["problems"] = shadow_problems(data, sources["products"])
+        data.update({"products": sources["products"], "outcomes": [], "plans": [],
+                     "removed": [], "quiet": False})
+        record["composition"] = data
+        record["plain"], record["html"] = render_plain(data), render_html(data)
+    except Exception as error:  # the shadow must never disturb the real letter
+        record["error"] = f"{type(error).__name__}: {error}"[:2000]
+        print(f"[daily shadow] {record['error']}", file=sys.stderr)
+    record["finished_at"] = now().isoformat()
+    product_memory._atomic_write(path, (json.dumps(record, ensure_ascii=False, indent=1) + "\n").encode())
+    return record
+
+
+def maybe_shadow(day: date) -> None:
+    if os.environ.get("PRODUCT_OWNER_STANDUP_SHADOW", "1") == "0" or shadow_path(day).exists():
+        return
+    try:
+        shadow(day)
+    except Exception as error:  # noqa: BLE001 — never disturb the real letter
+        print(f"[daily shadow] {type(error).__name__}: {error}", file=sys.stderr)
 
 
 def record_failure(moment: datetime, stage: str, reason: str, *, code: str | None = None) -> dict:
@@ -831,7 +1246,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--previous-plan", type=Path, help="Saved product-owned extraction of latest legacy daily")
+    parser.add_argument("--shadow", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                        help="Compose the unsent short variant for that date again and print it")
     args = parser.parse_args()
+    if args.shadow:
+        record = shadow(args.shadow)
+        print(record.get("plain") or record.get("error"))
+        return 0 if "error" not in record else 1
     result = maybe_send(force=args.force, legacy_path=args.previous_plan)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("action") in {"send", "skip"} else 1

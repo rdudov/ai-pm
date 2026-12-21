@@ -118,18 +118,25 @@ class DailyStandupRendering(unittest.TestCase):
         self.assertEqual(result["action"], "fail")
         compose.assert_not_called()
 
-    def test_failed_delivery_is_retried_no_more_than_hourly(self):
+    def test_failed_attempt_is_retried_at_the_next_tick(self):
+        # Until 21.12.2026 a failure waited an hour; with a 10:30 deadline the
+        # next 20-minute tick tries again while a full attempt still fits.
         at = datetime(2026, 8, 15, 6, 20, tzinfo=timezone.utc)
         previous = {"action": "fail",
                     "at": datetime(2026, 8, 15, 6, 0,
                                    tzinfo=timezone.utc).isoformat(),
                     "reason": "gmail unavailable"}
         with mock.patch.object(daily, "sent_today", return_value=False), \
-                mock.patch.object(daily, "compose") as compose:
+                mock.patch.object(daily, "source_packet", return_value={"plan": "plan"}), \
+                mock.patch.object(daily, "compose", side_effect=ValueError("bad")) as compose, \
+                mock.patch.object(thread_tick, "MAIL_TO", "user@example.test"), \
+                mock.patch.object(thread_tick, "MAIL_SCRIPT", Path(__file__)), \
+                mock.patch.object(thread_tick, "MAIL_PYTHON", Path(__file__)), \
+                contextlib.redirect_stderr(io.StringIO()):
             result = daily.maybe_send(at, previous=previous)
         self.assertEqual(result["action"], "fail")
-        self.assertTrue(result["deferred"])
-        compose.assert_not_called()
+        self.assertNotIn("deferred", result)
+        compose.assert_called_once()
 
     def test_daily_kind_bypasses_the_proactive_threshold_and_carries_raw_mime(self):
         at = datetime(2026, 8, 15, 6, 0, tzinfo=timezone.utc)
@@ -177,7 +184,7 @@ class DailyStandupRendering(unittest.TestCase):
             self.assertIn("Ждём восстановления фоновых проверок", html)
             self.assertEqual(deliver.call_args.args[1], "daily")
 
-    def test_refusals_preserve_bounded_direction_health_and_delivery_identity(self):
+    def test_forced_refusals_mail_nothing_and_keep_no_edition(self):
         import json
         at = datetime(2026, 11, 15, 10, tzinfo=timezone.utc)
         reason = "Вход для модели превысил допустимый размер."
@@ -206,35 +213,20 @@ class DailyStandupRendering(unittest.TestCase):
                     journal = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
                     self.assertEqual(daily.maybe_send(at, force=True)["action"], "fail")
                     self.assertEqual(daily.maybe_send(at, force=True)["action"], "fail")
-                    send.assert_called_once()
-                    message = BytesParser(policy=policy.default).parsebytes(send.call_args.kwargs["raw_message"])
-                    for kind in ("plain", "html"):
-                        body = message.get_body(preferencelist=(kind,)).get_content()
-                        self.assertIn(reason, body)
-                        self.assertIn("Demo: восстановить фоновую проверку", body)
+                    # The refusal letter is gone; direction health reaches the
+                    # owner in the edition or the partial edition by the deadline.
+                    send.assert_not_called()
                     with outbound.Ledger() as ledger:
                         entry = ledger.thread("portfolio")
                         self.assertFalse(entry.get("daily_editions"))
-                        self.assertTrue(outbound.event_delivered_anywhere(
+                        self.assertFalse(outbound.event_delivered_anywhere(
                             ledger.data, "daily:2026-11-15:refusal"))
                         self.assertEqual(entry["daily_standup"]["action"], "fail")
-
-    def test_unreadable_or_oversized_health_does_not_stop_refusal(self):
-        for error in (OSError("unreadable"), daily.startup_context.InputLimitError("health bound")):
-            with self.subTest(error=type(error).__name__), \
-                    mock.patch.object(daily, "source_packet", side_effect=ValueError("source")), \
-                    mock.patch.object(daily, "wake_health", side_effect=error), \
-                    mock.patch.object(thread_tick, "MAIL_TO", "user@example.test"), \
-                    mock.patch.object(thread_tick, "MAIL_SCRIPT", Path(__file__)), \
-                    mock.patch.object(thread_tick, "MAIL_PYTHON", Path(__file__)), \
-                    mock.patch.object(thread_tick, "deliver", return_value={"action": "send"}) as deliver:
-                self.assertEqual(daily.maybe_send(force=True)["action"], "fail")
-                deliver.assert_called_once()
 
     def test_persistent_unsafe_health_is_waiting_never_completed_work(self):
         import copy
         health = [{"product": "Demo", "blocker": "Пока не проверено соединение."}]
-        for refusal in (False, True):
+        for refusal in (False,):
             with self.subTest(refusal=refusal), \
                     mock.patch.object(daily, "source_packet", return_value={
                         "plan": "work", "snapshots": {}, "threads": {}, "wake_health": health}), \
@@ -248,7 +240,7 @@ class DailyStandupRendering(unittest.TestCase):
                 for day in (15, 16):
                     daily.maybe_send(datetime(2026, 11, day, 10, tzinfo=timezone.utc), force=True)
                     plain = deliver.call_args.args[3]
-                    extras = plain.split("Главное")[1].split("В работе")[0] if "Главное" in plain else ""
+                    extras = plain.split("Главное")[1].split("По продуктам")[0] if "Главное" in plain else ""
                     self.assertNotIn("фонов", extras)
                     self.assertIn("фонов", plain.split("Ждём событий")[1])
 
@@ -316,17 +308,11 @@ class DailyStandupRendering(unittest.TestCase):
                 engine.assert_called_once()
                 self.assertIn("stderr:\n" + err, journal.getvalue())
                 self.assertIn("stdout:\n" + out, journal.getvalue())
-                message = BytesParser(policy=policy.default).parsebytes(deliver.call_args.kwargs["raw_message"])
-                for kind in ("plain", "html"):
-                    body = message.get_body(preferencelist=(kind,)).get_content()
-                    self.assertIn("превысил допустимый размер" if known_limit
-                                  else "причина не установлена", body)
-                    self.assertIn("в журнале службы", body)
-                    for fragment in ("runtime header", "/private/runtime/path", "partial answer",
-                                     "input_too_large", "Input exceeds"):
-                        self.assertNotIn(fragment, body)
+                # No refusal letter any more: the owner gets the edition by the
+                # deadline, a partial one if need be (test_deadline_standup.py).
+                deliver.assert_not_called()
 
-    def test_daily_bound_refuses_model_but_sends_one_readable_daily_failure(self):
+    def test_daily_bound_refuses_model_and_sends_no_refusal_letter(self):
         at = datetime(2026, 8, 15, 10, 20, tzinfo=timezone.utc)
         with mock.patch.object(daily, "sent_today", return_value=False), \
                 mock.patch.object(daily, "source_packet", return_value={
@@ -339,9 +325,7 @@ class DailyStandupRendering(unittest.TestCase):
                 mock.patch.object(thread_tick, "deliver", return_value={"action": "send"}) as deliver:
             self.assertEqual(daily.maybe_send(at)["action"], "fail")
         run.assert_not_called()
-        deliver.assert_called_once()
-        self.assertIn("Оперативка не собрана", deliver.call_args.args[3])
-        self.assertIn("модель не вызвана", deliver.call_args.args[3])
+        deliver.assert_not_called()
 
 
 class PlanContinuity(unittest.TestCase):
@@ -365,7 +349,7 @@ class PlanContinuity(unittest.TestCase):
         with outbound.Ledger() as ledger:
             return self.copy(ledger.thread('portfolio').get('daily_editions', []))
 
-    def compose(self, packet, date, *, snapshot=None):
+    def compose(self, packet, date, *, snapshot=None, **_deadline):
         value = self.copy(SAMPLE)
         old = packet.get('previous_editions', [])
         value['plans'][0]['action'] = 'Подготовить итог ' + date + str(len(old))
@@ -504,8 +488,8 @@ class PlanContinuity(unittest.TestCase):
         def compose_with_sources(*args, input, **kwargs):
             context, = json.loads(input.split('Источник:\n', 1)[1])['previous_editions']
             new['previous_edition_reads'] = [
-                {'source': context['body_source']['source'], 'quote': 'В работе'},
-                {'source': context['html_source']['source'], 'quote': '<h2>В работе</h2>'},
+                {'source': context['body_source']['source'], 'quote': 'По продуктам'},
+                {'source': context['html_source']['source'], 'quote': '<h2>По продуктам</h2>'},
             ]
             return subprocess.CompletedProcess([], 0, json.dumps(new), '')
 

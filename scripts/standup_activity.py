@@ -531,7 +531,7 @@ def window_facts(directory: Path, start: datetime, end: datetime, position: dict
 
 
 def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None,
-            snapshot: Path | None = None) -> dict:
+            snapshot: Path | None = None, start: datetime | None = None) -> dict:
     """Commit our own verified positions only after a complete bounded inventory.
 
     This file contains positions, not events, delivery receipts or task_news
@@ -554,7 +554,7 @@ def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None,
                     or not isinstance(payload["positions"], dict)):
                 raise ValueError(f"Повреждена позиция чтения оперативки {path}")
             positions = payload["positions"]
-        result = _collect(moment, zone, positions, snapshot=snapshot)
+        result = _collect(moment, zone, positions, snapshot=snapshot, start=start)
         payload = {"repository": repository, "positions": positions}
         saved = {"schema_version": 1, "payload": payload,
                  "sha256": startup_context.digest_text(startup_context.render(payload))}
@@ -562,14 +562,19 @@ def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None,
         return result
 
 
-def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | None) -> dict:
+def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | None,
+             start: datetime | None = None) -> dict:
     import process_map_state as observer
     import thread_tick
 
     if moment.tzinfo is None:
         raise ValueError("Сбор результатов требует время с часовым поясом")
+    # The window is (start, end]. The standup passes the end of the last
+    # complete edition as start, so a retry or a late edition loses no hours.
     end = moment.astimezone(timezone.utc)
-    start = end - timedelta(hours=24)
+    start = start.astimezone(timezone.utc) if start is not None else end - timedelta(hours=24)
+    if start >= end:
+        raise ValueError("Окно суток пусто: начало не раньше конца")
     config = product_memory.installation().get("threads", {})
     catalogue = observer.query_tasks(["--status", "all"], limit=None, strict=True)
     tasks = {}

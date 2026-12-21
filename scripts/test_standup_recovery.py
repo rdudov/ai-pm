@@ -24,7 +24,7 @@ DATA = {"headline": "Work", "quiet": False, "waiting_count": 0,
         "extras": [], "removed": [], "waiting": []}
 
 
-def composition(packet, local_date, *, snapshot=None):
+def composition(packet, local_date, *, snapshot=None, **_deadline):
     value = copy.deepcopy(DATA)
     value["plans"][0]["action"] += local_date + str(len(packet.get("previous_editions", [])))
     previous = packet.get("previous_editions", [])
@@ -143,15 +143,16 @@ class DailyRecovery(unittest.TestCase):
             self.process(AT + timedelta(minutes=20))
             self.process(AT + timedelta(hours=1))
             self.assertEqual(self.engine.call_count, 1)
-            self.assertEqual(self.mail.call_count, 1)
+            # No refusal letter: before the deadline a failure is only recorded.
+            self.assertEqual(self.mail.call_count, 0)
         code, state = self.process(AT + timedelta(hours=2))
         self.assertEqual(code, 0)
         self.assertIsNone(state["snapshot"]["daily_failure"])
         self.assertEqual(state["daily_standup"]["action"], "send")
         self.assertTrue(daily.sent_today(AT))
-        self.assertEqual(self.mail.call_count, 2)
+        self.assertEqual(self.mail.call_count, 1)
         self.process(AT + timedelta(hours=3))
-        self.assertEqual(self.mail.call_count, 2)
+        self.assertEqual(self.mail.call_count, 1)
         journal = outbound.LEDGER.with_name("outbound-journal.jsonl").read_text()
         self.assertIn('"stage": "sources"', journal)
         self.assertIn('"action": "send"', journal)
@@ -198,7 +199,7 @@ class DailyRecovery(unittest.TestCase):
         code, state = self.process(AT + timedelta(hours=2))
         self.assertEqual(code, 0)
         self.assertIsNone(state["snapshot"]["daily_failure"])
-        self.assertEqual(self.mail.call_count, 3)  # legacy, refusal, correction
+        self.assertEqual(self.mail.call_count, 2)  # legacy, correction; no refusal letter
 
     def test_busy_owner_or_goal_session_cannot_consume_pending_failure(self):
         for gate in (mock.patch.object(tick, "yielded", return_value={"to": [
