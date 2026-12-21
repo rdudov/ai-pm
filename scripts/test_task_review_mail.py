@@ -41,6 +41,17 @@ def write_verbatim(task: Path, text: str = "original request") -> str:
     return task_review_mail.product_review.verbatim_sha256(task)
 
 
+@pytest.fixture(autouse=True)
+def model_writes_the_letter():
+    """A stand-in for the model that writes the letter: it echoes its facts."""
+    def echo(request: str) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(
+            [], 0, stdout=json.dumps({"subject": "Проверка", "body": request},
+                                     ensure_ascii=False), stderr="")
+    with mock.patch.object(task_review_mail.thread_tick, "ask_for_letter", side_effect=echo):
+        yield
+
+
 def seed_gmail_body(root: Path, source_id: str, text: str) -> Path:
     path = root / "inbox" / source_id / "body.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -110,11 +121,15 @@ def test_mandatory_mail_body_contains_verdict_and_reviewer_conclusion(
     ) as deliver:
         task_review_mail.send(task, "statement", "process")
     body = deliver.call_args.args[3]
-    assert "Заключение проверяющего: соответствует" in body
+    assert "соответствует запросу пользователя" in body
     assert result["conclusion_ru"] in body
-    assert "Сделать точную работу — Точная работа сделана" in body
-    assert "статус: выполнено" in body
-    assert "После квитанции Gmail работа начнётся" in body
+    assert "Сделать точную работу" in body and "Точная работа сделана" in body
+    assert '"итог": "выполнено"' in body
+    assert "работа начнётся сразу" in body
+    # The task number stays in the event identity; the owner reads the task by name.
+    subject = deliver.call_args.args[2]
+    assert '"задача": "example"' in body
+    assert "001" not in body and "001" not in subject
     assert deliver.call_args.kwargs["attachments"] == [str(report.resolve())]
 
 
@@ -189,7 +204,7 @@ def test_non_passing_review_is_mailed_but_does_not_become_a_passing_gate(
 
     assert validate.call_args.kwargs == {"require_passing": False}
     assert "не соответствует запросу пользователя" in deliver.call_args.args[3]
-    assert "статус: не выполнено" in deliver.call_args.args[3]
+    assert '"итог": "не выполнено"' in deliver.call_args.args[3]
 
 
 def test_completion_review_mail_then_terminal_recheck_is_reachable(
@@ -365,8 +380,8 @@ def test_mail_shows_consciously_out_of_scope_message_and_reason(tmp_path: Path) 
     ) as deliver:
         task_review_mail.send(task, "statement", "process")
     body = deliver.call_args.args[3]
-    assert "статус: отнесено к другой работе" in body
-    assert "Причина: Относится к другому каналу." in body
+    assert '"итог": "отнесено к другой работе"' in body
+    assert '"почему": "Относится к другому каналу."' in body
 
 
 def test_delivery_receipt_requires_the_dedicated_kind_and_event(tmp_path: Path) -> None:

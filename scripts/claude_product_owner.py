@@ -580,7 +580,11 @@ def codex_command(entry: str, extra: list[str]) -> list[str]:
         "-c", style, "-C", str(HOME), *workspace_access(),
     ]
     if entry == "print":
-        return [*common, "exec", "--ephemeral", "--skip-git-repo-check", "-"]
+        # Without `--ephemeral` until the second comparison of letters written
+        # in the background (stage 6 of product v2): Codex keeps each call's
+        # whole input and tool outputs in ~/.codex/sessions, which nothing else
+        # records. Put the flag back after that comparison.
+        return [*common, "exec", "--skip-git-repo-check", "-"]
     return [*common, *extra]
 
 

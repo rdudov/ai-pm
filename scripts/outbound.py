@@ -25,13 +25,9 @@ KEEP_LETTERS = 50
 KEEP_INSTRUCTIONS = 50
 
 EXTERNAL_INSTRUCTION = re.compile(r"(?:^|[-_])instruction\.md$", re.IGNORECASE)
-HANDOFF_HEADING = "Актуальная инструкция внешнему исполнителю:"
-HANDOFF_NOTE = ("Точное действие: передайте внешнему исполнителю перечисленные "
-                "пути и sha256. Файл лежит по этому пути на этой машине; у "
-                "внешнего исполнителя есть к ней доступ и он забирает документ "
-                "сам. sha256 посчитан с "
-                "байтов файла в минуту отправки этого письма — если ревью "
-                "перепишет инструкцию, придёт письмо о новой редакции.")
+HANDOFF_NOTE = ("внешний исполнитель имеет доступ к этой машине и забирает файл "
+                "по пути сам; от владельца нужно передать ему путь. Если "
+                "проверка перепишет инструкцию, придёт письмо о новой редакции")
 
 
 def event_delivered(entry: dict, event_id: str) -> bool:
@@ -199,7 +195,7 @@ def remember_instructions(entry: dict, items: list[dict], now: datetime) -> None
 
 
 def instruction_letter(thread: str, entry: dict | None = None) -> dict | None:
-    """Build one self-contained message only for an unsent registered file."""
+    """Facts for one letter about registered files not yet named to the owner."""
     try:
         found = external_instructions(thread)
     except Exception as error:  # noqa: BLE001
@@ -216,13 +212,15 @@ def instruction_letter(thread: str, entry: dict | None = None) -> dict | None:
               f"видна и не читается, письмо без её sha256 не собирается: "
               f"{', '.join(unreadable)}", file=sys.stderr)
         return None
-    lines = [f"Цель: {item['goal']}\n"
-             "Причина отправки: инструкция зарегистрирована, а результат "
-             "внешнего выполнения ещё не возвращён.\n"
-             f"- {item['task']} — {item['path']}\n  sha256: {item['sha256']}"
-             for item in found]
+    # Facts for the model that writes the letter (`thread_tick.written_letter`).
+    # The sha256 stays in the receipt, where it tells one edition from the next.
     return {
-        "body": f"{HANDOFF_HEADING}\n\n" + "\n".join(lines) + f"\n\n{HANDOFF_NOTE}",
+        "facts": {
+            "инструкции": [{"цель": item["goal"], "путь": item["path"]} for item in found],
+            "почему сейчас": "инструкция для внешнего исполнителя готова и прошла "
+                             "проверку, а результат внешнего выполнения ещё не вернулся",
+            "что нужно от владельца": HANDOFF_NOTE,
+        },
         "names": found,
         "event_id": instruction_event_id(thread, found[0]),
     }

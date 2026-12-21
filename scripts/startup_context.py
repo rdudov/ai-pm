@@ -41,7 +41,7 @@ MAX_POST_CURSOR_BYTES = 0
 MAX_PACKET_CHARS = 480_000
 MAX_PROMPT_CHARS = 600_000
 # 16 000 until 21.12.2026. The shared style text then moved out of AGENTS.md
-# into a skill of its own, with reasons and examples (about 5 000 characters
+# into a skill of its own, with reasons and examples (about 6 600 characters
 # instead of 900), and it reaches every wake beside the loaded AGENTS.md.
 MAX_EVENT_BASE_CHARS = 24_000
 SECTION_CHARS = {

@@ -726,11 +726,13 @@ class ExternalInstruction(unittest.TestCase):
             path = self.a_deliverable(home, 1272, "a100-run-instruction.md", "run\n")
             letter = self.letter(home, ((1272, "blocked"),))
         digest = hashlib.sha256(b"run\n").hexdigest()
-        self.assertIn(str(path), letter["body"])
-        self.assertIn(digest, letter["body"])
-        self.assertIn("Цель внешней задачи 1272", letter["body"])
-        self.assertIn("результат внешнего выполнения ещё не возвращён", letter["body"])
-        self.assertIn("Точное действие", letter["body"])
+        facts = json.dumps(letter["facts"], ensure_ascii=False)
+        self.assertIn(str(path), facts)
+        self.assertIn("Цель внешней задачи 1272", facts)
+        self.assertIn("результат внешнего выполнения ещё не вернулся", facts)
+        self.assertIn("передать ему путь", facts)
+        # The digest tells editions apart in the receipt; the owner never reads it.
+        self.assertNotIn(digest, facts)
         self.assertEqual(letter["event_id"], f"instruction:deep-research:1272:{digest}")
 
     def test_rework_rounds_emit_nothing_until_the_latest_round_is_approved(self):
@@ -801,8 +803,9 @@ class ExternalInstruction(unittest.TestCase):
             new = self.a_deliverable(home, 1272, "instruction.md", "new\n")
             old = self.a_deliverable(home, 1233, "instruction.md", "old\n")
             letter = self.letter(home, ((1272, "blocked"), (1233, "completed")))
-        self.assertIn(str(new), letter["body"])
-        self.assertNotIn(str(old), letter["body"])
+        facts = json.dumps(letter["facts"], ensure_ascii=False)
+        self.assertIn(str(new), facts)
+        self.assertNotIn(str(old), facts)
 
     def test_already_named_bytes_do_not_get_a_message_built(self):
         with tempfile.TemporaryDirectory() as home:
@@ -833,7 +836,18 @@ class ExternalInstruction(unittest.TestCase):
         self.assertIn("не читается", noise.getvalue())
 
 
+def model_writes(request: str) -> subprocess.CompletedProcess:
+    """A stand-in for the model that writes the letter: it echoes its facts."""
+    return subprocess.CompletedProcess(
+        [], 0, stdout=json.dumps({"subject": "Письмо", "body": request},
+                                 ensure_ascii=False), stderr="")
+
+
 class HeldDocumentDoor(unittest.TestCase):
+    def setUp(self):
+        self.model = self.enterContext(
+            mock.patch.object(tick, "ask_for_letter", side_effect=model_writes))
+
     def report(self, home: str, *, registered: bool = True) -> tuple[dict, Path, str]:
         task = Path(home) / "tasks" / "1316-ready-document"
         box = task / "deliverables"
@@ -869,8 +883,35 @@ class HeldDocumentDoor(unittest.TestCase):
         self.assertEqual(receipts[0]["action"], "send")
         self.assertEqual(receipts[0]["event_id"], f"document:1316:{digest}")
         self.assertIn(document.name, send.call_args.args[1])
-        self.assertIn(digest, send.call_args.args[1])
+        self.assertIn("Ответ про фанеру", send.call_args.args[1])
+        # The model is told what the owner needs: no task number, no sha256.
+        self.assertNotIn(digest, send.call_args.args[1])
+        self.assertNotIn("1316", send.call_args.args[1])
         self.assertEqual(send.call_args.kwargs["attachments"], [str(document.resolve())])
+
+    def test_a_model_that_writes_nothing_leaves_the_document_owed(self):
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="engine down")
+        with tempfile.TemporaryDirectory() as home:
+            report, _document, digest = self.report(home)
+            ledger = Path(home) / "outbound.json"
+            with mock.patch.object(tick, "REPO", Path(home)), \
+                    mock.patch.object(outbound, "LEDGER", ledger), \
+                    mock.patch.object(tick, "ask_for_letter", return_value=failed), \
+                    mock.patch.object(tick, "send_mail", return_value="gmail-notice") as send, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                first = tick.deliver_undelivered("process", report["title"], report, AT)
+                second = tick.deliver_undelivered(
+                    "process", report["title"], report, AT + timedelta(minutes=20))
+                data = json.loads(ledger.read_text(encoding="utf-8"))
+        self.assertEqual(first[0]["action"], "fail")
+        self.assertEqual(second[0]["action"], "fail")
+        # One notice a day, written by code; the document itself is still owed.
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(send.call_args.args[0], "Продакт: модель не смогла написать письмо")
+        self.assertEqual(send.call_args.kwargs.get("attachments"), None)
+        delivered = data["threads"]["process"]["delivered_events"]
+        self.assertNotIn(f"document:1316:{digest}", delivered)
+        self.assertTrue(any(key.startswith("model-failure:") for key in delivered))
 
     def test_the_same_document_revision_is_not_mailed_twice(self):
         with tempfile.TemporaryDirectory() as home:

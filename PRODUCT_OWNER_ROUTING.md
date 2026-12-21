@@ -24,8 +24,10 @@ environment restores the overview for every interactive entry at once.
 
 The existing Codex interactive and print execution paths are reused. Print
 callers receive only model output on stdout and routing diagnostics on stderr.
-Print and mail calls start a fresh `codex exec --ephemeral`, without persisting
-session rollout files. Interactive calls and explicit resumes retain persistence;
+Print and mail calls start a fresh `codex exec`. Until 21.12.2026 they ran
+`--ephemeral`, without persisting session rollout files; the flag is off until
+the comparison of background letters of stage 6 (product v2) has its inputs,
+and goes back after it. Interactive calls and explicit resumes retain persistence;
 goal-session turns keep their separate session/resume command path.
 If a thread tick receives a nonzero engine exit, it writes that exit code and
 the full captured stderr and stdout to the existing service journal. It sends

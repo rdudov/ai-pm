@@ -1690,6 +1690,11 @@ class RunnerContractIsWatched(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.addCleanup(self._ledger.cleanup)
+        # The model writes the alarm from facts; this stand-in echoes them.
+        self.model = self.enterContext(mock.patch.object(
+            tick, "ask_for_letter", side_effect=lambda request: subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps({"subject": "Тревога", "body": request},
+                                         ensure_ascii=False), stderr="")))
 
     def test_the_wake_up_asks_before_it_observes(self):
         # Ordering is the whole point: `build` is what dies on a renamed name,
@@ -1707,11 +1712,22 @@ class RunnerContractIsWatched(unittest.TestCase):
             found, reminder = tick.runner_contract_alarm("process", {}, moment, announce=True)
         self.assertEqual(found, violation)
         self.assertEqual(mailed.call_count, 1)
-        subject, body = mailed.call_args.args[:2]
-        self.assertEqual(subject, "Продакт: контракт с task_runner разошёлся")
+        _subject, body = mailed.call_args.args[:2]
         self.assertIn("наблюдение продакта держится на именах из task-agent", body)
         self.assertIn("разошлось", body)
         self.assertEqual(reminder["at"], moment.isoformat())
+
+    def test_an_alarm_the_model_did_not_write_is_asked_for_again(self):
+        violation = [{"kind": "name", "text": "разошлось", "src": "источник"}]
+        moment = datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="down")
+        with mock.patch.object(tick.runner_contract, "check", return_value=violation), \
+                mock.patch.object(tick, "product_review_boundary_violations", return_value=[]), \
+                mock.patch.object(tick, "ask_for_letter", return_value=failed), \
+                mock.patch.object(tick, "send_mail", return_value="gmail") as mailed:
+            _found, reminder = tick.runner_contract_alarm("process", {}, moment, announce=True)
+        self.assertIsNone(reminder)
+        self.assertEqual(mailed.call_args.args[0], "Продакт: модель не смогла написать письмо")
 
     def test_the_same_divergence_is_not_repeated_every_twenty_minutes(self):
         # Twelve wake-ups an hour saying the same thing is a mute button by
@@ -1781,12 +1797,11 @@ class RunnerContractIsWatched(unittest.TestCase):
         self.assertEqual(found[0]["kind"], "product_review_boundary")
         self.assertIn("программа отправки писем о проверке не найдена", found[0]["text"])
         self.assertEqual(mailed.call_count, 1)
-        subject, body = mailed.call_args.args[:2]
-        self.assertIn("обязательная проверка", subject.lower())
+        _subject, body = mailed.call_args.args[:2]
         self.assertIn("обязательная проверка", body.lower())
         self.assertNotIn("enforcement requested", body)
         self.assertNotIn("mail owner is missing", body)
-        self.assertNotIn("контракт с task_runner разошёлся", subject)
+        self.assertNotIn("наблюдение продакта держится на именах", body)
         self.assertIsNotNone(reminder)
 
     def test_a_terminal_boundary_failure_is_reported_once(self):
@@ -1806,7 +1821,7 @@ class RunnerContractIsWatched(unittest.TestCase):
         moment = datetime(2026, 8, 27, 3, 0, tzinfo=timezone.utc)
         with mock.patch.object(tick.product_memory, "tasks_repo", return_value=tasks.parent), \
                 mock.patch.object(tick.runner_contract, "check", return_value=[]), \
-                mock.patch.object(tick, "deliver", return_value={"delivered": True}) as delivered:
+                mock.patch.object(tick, "written_letter", return_value={"delivered": True}) as delivered:
             found, _reminder = tick.runner_contract_alarm(
                 "process", {}, moment, announce=True
             )

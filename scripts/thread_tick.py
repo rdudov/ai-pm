@@ -121,6 +121,8 @@ UNDELIVERED_SECONDS = tunable("PRODUCT_OWNER_UNDELIVERED_SECONDS", 1800)
 # How long the woken owner may take, and how long the two side channels may.
 WAKE_TIMEOUT = tunable("PRODUCT_OWNER_WAKE_TIMEOUT_SECONDS", 1800)
 MAIL_TIMEOUT = tunable("PRODUCT_OWNER_MAIL_TIMEOUT_SECONDS", 180)
+# A letter code owes is short: the model writes it from the facts it is handed.
+LETTER_TIMEOUT = tunable("PRODUCT_OWNER_LETTER_TIMEOUT_SECONDS", 600)
 # An explicit diagnostic threshold. Zero leaves the threshold unset.
 CODEX_HEAVY_PERCENT = tunable("PRODUCT_OWNER_CODEX_HEAVY_PERCENT", 0) or None
 # Письма, которые при неудачной отправке не уходят в общую очередь проактивных
@@ -383,21 +385,18 @@ def deliver_undelivered(thread: str, title: str, report: dict,
         digest = hashlib.sha256(
             "\n".join(sorted(document_aliases)).encode("utf-8")).hexdigest()
         event_id = f"documents:{digest}"
-    listing = "\n".join(
-        f"- Задача {item['task']}: {item['title']}\n"
-        f"  Документ: {Path(item['name']).name}\n"
-        f"  sha256: {item['sha256']}"
-        for item in selected)
-    body = (
-        f"Над чем работаем\n\n{listing}\n\n"
-        "Эти готовые документы оставались на диске и ещё не были доставлены.\n\n"
-        "Файлы приложены к письму. Дошло, читается?"
-    )
-    subject = (f"Продакт: {title} — готовый документ {Path(selected[0]['name']).name}"
-               if len(selected) == 1 else
-               f"Продакт: {title} — готовые документы ({len(selected)})")
-    return [deliver(
-        thread, "document", subject, body, moment,
+    facts = {
+        "направление": title,
+        "что случилось": "готовые документы задач лежали на диске и не были "
+                         "доставлены владельцу; теперь они приложены к письму",
+        "документы": [{"задача": item["title"], "файл": Path(item["name"]).name}
+                      for item in selected],
+    }
+    return [written_letter(
+        thread, "document",
+        "готовые документы, которые не были доставлены" if len(selected) > 1
+        else f"готовый документ «{Path(selected[0]['name']).name}», который не был доставлен",
+        facts, moment,
         attachments=[item["path"] for item in selected],
         event_id=event_id, event_aliases=event_aliases,
         selected_by="undelivered_door")]
@@ -970,6 +969,96 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
             "state/outbound-journal.jsonl — все попытки доставки подряд"}
 
 
+LETTER_REQUEST = """Код должен отправить владельцу письмо: {about}.
+Что известно, ниже; это всё, других источников не открывай и ничего не добавляй.
+{attached}Напиши тему и текст письма по тексту о стиле, который ты получил.
+Верни только JSON: {{"subject": "...", "body": "..."}}.
+
+{facts}"""
+
+
+def written_letter(thread: str, kind: str, about: str, facts: dict,
+                   moment: datetime, **delivery) -> dict:
+    """Send a letter the code owes, in words the model writes.
+
+    Code knows that a letter is due and which facts and files it carries; until
+    21.12.2026 it also wrote the text from a template, and the owner read task
+    numbers, sha256 and headings nobody had explained. Now the model writes the
+    text from the facts under the same style text as every other letter, and
+    `deliver` still owns the event, the attachments and the receipt.
+
+    If the model gives no letter, nothing about the event is sent and the next
+    tick asks again; the owner gets `model_failure_notice` instead, which is the
+    one letter code still writes itself.
+    """
+    attached = ("Файлы код приложит к письму сам.\n"
+                if delivery.get("attachments") else "")
+    request = LETTER_REQUEST.format(
+        about=about, attached=attached,
+        facts=json.dumps(facts, ensure_ascii=False, indent=2))
+    try:
+        result = ask_for_letter(request)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return model_failure_notice(thread, about, f"{type(error).__name__}", moment)
+    if result.returncode != 0:
+        return model_failure_notice(
+            thread, about, engine_failure(result, thread), moment)
+    try:
+        letter = parse_letter(result.stdout or "")
+    except ValueError as error:
+        print(f"[{thread}] письмо «{about}»: {error}", file=sys.stderr)
+        return model_failure_notice(
+            thread, about, "модель вернула не тему и текст письма", moment)
+    return deliver(thread, kind, letter["subject"], letter["body"], moment, **delivery)
+
+
+def ask_for_letter(request: str) -> subprocess.CompletedProcess:
+    """The same launcher as every other background call, so the same style text."""
+    return subprocess.run(
+        [str(CLAUDE_PRODUCT_OWNER), "--entry", "print"], input=request,
+        capture_output=True, text=True, cwd=HOME,
+        env={**os.environ, "IS_SANDBOX": "1"}, timeout=LETTER_TIMEOUT)
+
+
+def parse_letter(text: str) -> dict:
+    payload = text.strip()
+    fenced = COMPOSED_FENCE.search(payload)
+    if fenced:
+        payload = fenced.group("payload").strip()
+    try:
+        value = json.loads(payload)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"не JSON: {error}") from error
+    if (not isinstance(value, dict)
+            or not all(isinstance(value.get(key), str) and value[key].strip()
+                       for key in ("subject", "body"))):
+        raise ValueError("нужны непустые subject и body")
+    return {"subject": value["subject"].strip(), "body": value["body"].strip()}
+
+
+def model_failure_notice(thread: str, about: str, reason: str,
+                         moment: datetime) -> dict:
+    """The one letter code writes itself: the model could not write one.
+
+    At most one a day, whatever the number of letters waiting: the event the
+    model failed to describe stays unsent and is asked for again next tick.
+    The returned record is the failed letter's, so callers never mistake the
+    notice for the letter they owed.
+    """
+    print(f"[{thread}] письмо «{about}» не написано: {reason}", file=sys.stderr)
+    day = moment.astimezone(daily_standup.LOCAL_ZONE).date().isoformat()
+    deliver(thread, "alarm", "Продакт: модель не смогла написать письмо",
+            f"Я должен был написать вам: {about}. Модель, которая пишет письма, "
+            f"не ответила ({reason}). Попробую снова при следующей проверке, "
+            "через 20 минут, и письмо придёт, когда модель ответит. Если такое "
+            "письмо пришло, а обещанного нет и через час, модель всё ещё "
+            "недоступна; подробности — в журнале службы.",
+            moment, event_id=f"model-failure:{day}", selected_by="model_failure_notice")
+    return {"at": moment.isoformat(), "thread": thread, "action": "fail",
+            "delivered": None, "reason": f"письмо не написано: {reason}",
+            "decision_owner": "written_letter"}
+
+
 def product_review_boundary_violations() -> list[dict]:
     """Return enforced review boundaries that degraded to unavailable owners."""
     tasks_root = product_memory.tasks_repo() / "tasks"
@@ -1064,33 +1153,27 @@ def runner_contract_alarm(thread: str, stored: dict, moment: datetime,
     if announce and repeatable(reminder, signature, moment):
         boundary = [item for item in violations if item.get("kind") == "product_review_boundary"]
         contract = [item for item in violations if item.get("kind") != "product_review_boundary"]
-        if boundary and not contract:
-            subject = "Продакт: обязательная проверка задач отключилась"
-            told = (
-                "Обязательная проверка постановки или результата задачи сейчас не работает:\n\n"
-                + "\n".join(f"- {item['text']}\n  ({item['src']})" for item in boundary)
-                + "\n\nПока причина не устранена, система может пропустить задачу без проверки."
-            )
-        else:
-            subject = "Продакт: контракт с task_runner разошёлся"
-            told = (
-                f"[{thread}] наблюдение продакта держится на именах из task-agent, "
-                f"и они разошлись:\n\n"
-                + "\n".join(f"- {item['text']}\n  ({item['src']})" for item in contract)
-                + "\n\nПока это не починено, живые прогоны, простой и свежесть работы "
-                  "считаются кодом, который может отвечать ошибкой вместо ответа."
-            )
-            if boundary:
-                told += (
-                    "\n\nКроме того, обязательная проверка задач сейчас недоступна:\n\n"
-                    + "\n".join(
-                        f"- {item['text']}\n  ({item['src']})" for item in boundary
-                    )
-                )
-        delivery = deliver(thread, "alarm", subject, told, moment)
+        facts = {"направление": thread}
+        if contract:
+            facts["что сломалось"] = (
+                "наблюдение продакта держится на именах из task-agent, и они "
+                "разошлись; пока это не починено, живые прогоны, простой и "
+                "свежесть работы считает код, который может падать с ошибкой")
+            facts["расхождения"] = [item["text"] for item in contract]
+        if boundary:
+            facts["обязательная проверка задач"] = (
+                "не работает; пока причина не устранена, задача может пройти без "
+                "проверки постановки или результата")
+            facts["где не работает"] = [item["text"] for item in boundary]
+        delivery = written_letter(
+            thread, "alarm",
+            "сломалась связь продакта с запускателем задач" if contract
+            else "обязательная проверка задач отключилась",
+            facts, moment)
         if delivery.get("delivered") is True or delivery.get("action") == "drop":
             remember_reported_boundary_alarms(boundary, moment)
-        reminder = {"at": moment.isoformat(), "signature": signature}
+            reminder = {"at": moment.isoformat(), "signature": signature}
+        # Otherwise the alarm is not said yet: the next tick asks again.
     return violations, reminder
 
 
@@ -1502,10 +1585,11 @@ def main() -> int:
     with outbound.Ledger() as ledger:
         letter = outbound.instruction_letter(args.thread, ledger.thread(args.thread))
     if letter is not None:
-        mail.append(deliver(
+        mail.append(written_letter(
             args.thread, "instruction",
-            f"Продакт: {report['title']} — путь к зарегистрированной инструкции для внешнего исполнителя",
-            letter["body"], moment, names_instructions=letter["names"],
+            "инструкцию для внешнего исполнителя пора передать ему",
+            {"направление": report["title"], **letter["facts"]}, moment,
+            names_instructions=letter["names"],
             event_id=letter["event_id"], selected_by="instruction_door"))
 
     # A held document is the same kind of mechanical event as a registered

@@ -22,6 +22,7 @@ except ImportError:  # direct repository verification before installation
     import product_review
 
 import lesson
+import process_map_recorder
 import product_memory
 import thread_tick
 
@@ -279,8 +280,6 @@ def send(task_dir: Path, stage: str, thread: str) -> dict:
     if not passed or result is None:
         raise ValueError(detail)
     report = product_review.report_path(task_dir, stage)
-    number = task_number(task_dir)
-    title = "постановка и независимая проверка" if stage == "statement" else "результат работы и независимая проверка"
     conclusion = str(result["conclusion_ru"]).strip()
     comparison = product_review.validate_requirement_comparison(
         product_review.verbatim_record_for_result(task_dir, stage, result),
@@ -288,24 +287,24 @@ def send(task_dir: Path, stage: str, thread: str) -> dict:
         stage,
         require_passing=False,
     )
-    comparison_lines = []
     outcome_labels = {
         "satisfied": "выполнено",
         "not_satisfied": "не выполнено",
         "not_a_requirement": "не является требованием",
         "out_of_scope": "отнесено к другой работе",
     }
+    checked = []
     for item in comparison:
         requirement = str(item.get("requirement") or "").strip()
         observed = str(item.get("observed_result") or "").strip()
-        outcome = outcome_labels.get(str(item.get("outcome") or ""), "не установлено")
-        reason = str(item.get("reason") or "").strip()
         if requirement and observed:
-            suffix = f" Причина: {reason}" if reason else ""
-            comparison_lines.append(
-                f"- {requirement} — {observed} (статус: {outcome}).{suffix}"
-            )
-    comparison_block = "\n".join(comparison_lines)
+            checked.append({
+                "требование владельца": requirement,
+                "что получилось": observed,
+                "итог": outcome_labels.get(str(item.get("outcome") or ""), "не установлено"),
+                **({"почему": str(item["reason"]).strip()}
+                   if str(item.get("reason") or "").strip() else {}),
+            })
     verdict_labels = {
         "satisfied": "соответствует запросу пользователя",
         "not_satisfied": "не соответствует запросу пользователя",
@@ -314,31 +313,27 @@ def send(task_dir: Path, stage: str, thread: str) -> dict:
     verdict = verdict_labels.get(str(result.get("verdict") or ""))
     if verdict is None:
         raise ValueError("product-review result has an unknown verdict")
-    attachment_sentence = (
-        "Полная постановка и короткое заключение находятся в одном HTML-файле. "
-        if stage == "statement"
-        else "Полный отчёт о результате и заключение находятся в одном HTML-файле. "
-    )
-    transition_sentence = (
-        "После квитанции Gmail работа начнётся без ожидания подтверждения."
-        if stage == "statement"
-        else "После квитанции Gmail задача сможет завершиться без ожидания подтверждения."
-    )
-    body = (
-        f"Над чем работаем\n\n- Задача {number}: {title}.\n\n"
-        f"Заключение проверяющего: {verdict}.\n\n"
-        f"{conclusion}\n\n"
-        + ("Сверка с дословными требованиями\n\n" + comparison_block + "\n\n" if comparison_block else "")
-        + attachment_sentence
-        + transition_sentence
-        + "\n\n"
-        "От вас ничего не требуется. Если вы заметите отклонение, ответьте в этой цепочке."
-    )
-    return thread_tick.deliver(
+    facts = {
+        "задача": (process_map_recorder.read_frontmatter(task_dir).get("title")
+                   or task_dir.name).removeprefix(f"{task_number(task_dir)}-"),
+        "что проверено": ("постановка задачи до начала работы" if stage == "statement"
+                          else "результат работы перед завершением задачи"),
+        "заключение независимого проверяющего": verdict,
+        "вывод проверяющего": conclusion,
+        **({"сверка с требованиями владельца": checked} if checked else {}),
+        "вложение": ("полная постановка и заключение одним HTML-файлом" if stage == "statement"
+                     else "полный отчёт о результате и заключение одним HTML-файлом"),
+        "что дальше": ("работа начнётся сразу, подтверждения от владельца не ждёт"
+                       if stage == "statement" else
+                       "задача сможет завершиться, подтверждения от владельца не ждёт"),
+        "что нужно от владельца": "ничего; если он заметит отклонение, ответить на это письмо",
+    }
+    return thread_tick.written_letter(
         thread,
         KINDS[stage],
-        f"Задача {number}: {title}",
-        body,
+        "независимая проверка " + ("постановки задачи" if stage == "statement"
+                                   else "результата задачи") + " закончена",
+        facts,
         datetime.now(timezone.utc),
         attachments=[str(report.resolve())],
         event_id=event_id(task_dir, stage, result),
