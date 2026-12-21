@@ -351,6 +351,7 @@ def assessment_units(inventory: dict) -> dict:
             if unit["id"] in result:
                 raise ValueError("Повторный id первичного основания суток")
             result[unit["id"]] = {**unit, "task_id": candidate["id"], "root": root,
+                                  "window_start": candidate.get("window_start"),
                                   "required_sources": ([x["source"] for x in unit["sources"]]
                                                        if original is not candidate else
                                                        [x["source"] for x in unit["sources"]
@@ -531,7 +532,8 @@ def window_facts(directory: Path, start: datetime, end: datetime, position: dict
 
 
 def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None,
-            snapshot: Path | None = None, start: datetime | None = None) -> dict:
+            snapshot: Path | None = None, start: datetime | None = None,
+            carried: dict[str, str] | None = None) -> dict:
     """Commit our own verified positions only after a complete bounded inventory.
 
     This file contains positions, not events, delivery receipts or task_news
@@ -554,7 +556,7 @@ def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None,
                     or not isinstance(payload["positions"], dict)):
                 raise ValueError(f"Повреждена позиция чтения оперативки {path}")
             positions = payload["positions"]
-        result = _collect(moment, zone, positions, snapshot=snapshot, start=start)
+        result = _collect(moment, zone, positions, snapshot=snapshot, start=start, carried=carried)
         payload = {"repository": repository, "positions": positions}
         saved = {"schema_version": 1, "payload": payload,
                  "sha256": startup_context.digest_text(startup_context.render(payload))}
@@ -563,7 +565,7 @@ def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None,
 
 
 def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | None,
-             start: datetime | None = None) -> dict:
+             start: datetime | None = None, carried: dict[str, str] | None = None) -> dict:
     import process_map_state as observer
     import thread_tick
 
@@ -611,27 +613,34 @@ def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | N
 
     observations = goal_observations(start, tasks, config, snapshot=snapshot)
     receipt_observations(observations, receipts)
+    # A task the previous edition could not reconcile (insufficient) comes back
+    # with the start of the window it belonged to, so its result is not lost.
+    carried = {key: min(instant(since), start) for key, since in (carried or {}).items() if key in tasks}
     candidates = []
     for key, (task, directory) in tasks.items():
+        since = carried.get(key, start)
         paths = [directory / name for name in REPORTS if (directory / name).exists()]
-        product_records = manual_records(directory, start)
+        product_records = manual_records(directory, since)
         units = observations.get(key, [])
-        for proof in evidence_decisions(directory, key, start, end, snapshot=snapshot):
+        for proof in evidence_decisions(directory, key, since, end, snapshot=snapshot):
             proof_observation(units, key, proof)
         # Candidate freshness is deliberately broader than an action's date.
         # A concurrent/future write cannot hide an earlier action in its body.
         probes = paths + [directory / name for name in FACT_PATHS if (directory / name).exists()]
-        fresh = any(path.stat().st_mtime > start.timestamp() for path in probes)
-        if not fresh and not product_records and not units:
+        fresh = any(path.stat().st_mtime > since.timestamp() for path in probes)
+        if not fresh and not product_records and not units and key not in carried:
             continue
         originals = {str(path): source(path, snapshot=snapshot) for path in paths}
         if str(directory / "task.md") not in originals:
             raise ValueError(f"Нет первичной постановки {directory / 'task.md'}")
-        events, positions[str(directory)] = window_facts(directory, start, end, positions.get(str(directory), {}))
+        events, position = window_facts(directory, since, end, positions.get(str(directory), {}))
+        if since == start:
+            positions[str(directory)] = position
         candidates.append({"id": key, "title": task["title"], "projects": task.get("projects", []),
                            "sources": list(originals.values()), "events": events,
                            "product_records": manual_record_manifest(product_records),
-                           "observations": units})
+                           "observations": units,
+                           **({"window_start": since.isoformat()} if since < start else {})})
     result = {"window": {"start": start.isoformat(), "end": end.isoformat(),
                          "timezone": zone, "interval": "(start,end]"},
               "directions": {name: {field: value.get(field, []) for field in
@@ -741,8 +750,9 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
     ids = [row["id"] for row in decisions]
     if sorted(ids) != sorted(candidates):
         raise ValueError("Каждый кандидат суток требует ровно одну оценку; чужие id запрещены")
-    start, end = (instant(inventory["window"][key]) for key in ("start", "end"))
+    window_start, end = (instant(inventory["window"][key]) for key in ("start", "end"))
     seen_results, result_tasks, duplicates = set(), {}, []
+    gaps = []
     takeaways, stages = set(), {}
     for row in decisions:
         disposition = row["disposition"]
@@ -751,7 +761,13 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
         if not isinstance(row.get("reason"), str) or not row["reason"].strip():
             raise ValueError("Каждая оценка требует объяснение по первичным фактам")
         if disposition == "insufficient":
-            raise SourceUnavailable(f"Неполные источники задачи {row['id']}: {row['reason']}")
+            # Until 22.12.2026 one such candidate refused the whole letter (six
+            # mornings in a row). Now it is a named gap of the edition and its
+            # task comes back in the next one with this window's start.
+            if row.get("results"):
+                raise ValueError("Результат разрешён только подтверждённому основанию")
+            gaps.append(candidates[row["id"]]["task_id"])
+            continue
         if disposition == "result":
             if not isinstance(row.get("results"), list) or not row["results"]:
                 raise ValueError("Подтверждённое основание требует отдельные результаты")
@@ -759,6 +775,7 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
             raise ValueError("Результат разрешён только подтверждённому основанию")
         # Even a 'no change' decision has to cite what was actually checked.
         unit = candidates[row["id"]]
+        start = instant(unit["window_start"]) if unit.get("window_start") else window_start
         citations = row.get("evidence")
         if not isinstance(citations, list) or not citations:
             raise ValueError("Оценка без прочитанного первичного источника")
@@ -843,6 +860,16 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
         raise ValueError("Каждый подтверждённый результат суток должен быть связан с итогом ровно один раз")
     if result_tasks and data.get("quiet"):
         raise ValueError("Тихий день скрывает подтверждённые результаты")
+    if gaps:
+        gap = data.get("gap")
+        if not isinstance(gap, str) or not gap.strip():
+            raise ValueError("Неподтверждённая работа требует строку пробела в выпуске")
+        if data.get("quiet"):
+            raise ValueError("Тихий день скрывает неподтверждённую работу")
+    elif data.get("gap"):
+        raise ValueError("Строка пробела без неподтверждённой работы")
+    if gaps:
+        data["insufficient"] = sorted(set(gaps))
 
 
 def main() -> None:

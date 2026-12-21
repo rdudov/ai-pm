@@ -438,7 +438,7 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     # The day's window ends at the collection hour; here that is NOW itself.
     monkeypatch.setattr(daily, 'COLLECT_AT', NOW.astimezone(daily.DAY_ZONE).time())
 
-    def collect_packet(moment, *, snapshot, start=None):
+    def collect_packet(moment, *, snapshot, start=None, carried=None):
         assert moment == NOW and start == NOW - timedelta(hours=24)
         snapshots.append(snapshot)
         return {**packet, 'daily_activity': activity.collect(moment, 'UTC', snapshot=snapshot, start=start)}
@@ -1017,3 +1017,40 @@ def test_refusal_never_commits_partial_positions_and_retry_rechecks(runtime, mon
     damaged = json.loads(checkpoint.read_text()); damaged['payload']['positions'] = {}
     checkpoint.write_text(json.dumps(damaged))
     with pytest.raises(ValueError, match='Повреждена позиция'): activity.collect(NOW, 'UTC')
+
+
+def test_insufficient_work_is_a_named_gap_not_a_refused_edition(runtime):
+    """Until 22.12.2026 one unreconciled task refused the whole standup."""
+    task(runtime, 1)
+    inventory = activity.collect(NOW, 'UTC')
+    value = document(inventory, 'insufficient')
+    with pytest.raises(ValueError, match='строку пробела'):
+        activity.validate(copy.deepcopy(value), inventory)
+    value['gap'] = 'Не подтверждена доставка письма по одной работе.'
+    activity.validate(value, inventory)
+    assert value['insufficient'] == ['1']
+    value['activity_assessments'][0]['results'] = [{'id': 'x'}]
+    with pytest.raises(ValueError, match='Результат разрешён'):
+        activity.validate(value, inventory)
+    clean = document(inventory)
+    clean['gap'] = 'Лишняя строка.'
+    with pytest.raises(ValueError, match='без неподтверждённой'):
+        activity.validate(clean, inventory)
+
+
+def test_carried_task_returns_with_its_own_window(runtime):
+    earlier = NOW - timedelta(hours=30)
+    task(runtime, 1, stamp=earlier + timedelta(hours=1))
+    assert activity.collect(NOW, 'UTC')['candidates'] == []
+    since = earlier.isoformat()
+    inventory = activity.collect(NOW, 'UTC', carried={'1': since, '404': since})
+    [candidate] = inventory['candidates']
+    assert candidate['window_start'] == since
+    value = document(inventory)
+    at = (earlier + timedelta(hours=1)).isoformat()
+    value['activity_assessments'][0]['results'][0]['at'] = at
+    activity.validate(value, inventory)
+    plain = copy.deepcopy(inventory)
+    plain['candidates'][0].pop('window_start')
+    with pytest.raises(ValueError, match='вне общего окна'):
+        activity.validate(value, plain)

@@ -56,7 +56,7 @@ def test_day_bounds_are_moscow_hours():
 def test_every_attempt_of_a_date_reads_one_window_from_the_last_complete_edition(home):
     seen = []
 
-    def packet(moment, *, snapshot, start):
+    def packet(moment, *, snapshot, start, carried=None):
         seen.append((moment, start))
         raise ValueError("source unreadable")
 
@@ -256,3 +256,34 @@ def test_partial_edition_carries_direction_health_and_survives_its_failure(home,
         assert "фоновые_проверки_не_проснулись" not in facts
     else:
         assert facts["фоновые_проверки_не_проснулись"] == ["Demo: Вход велик."]
+
+
+def test_unreconciled_work_returns_in_the_next_edition_with_its_window(home):
+    start = (PREVIOUS_END - timedelta(hours=24)).isoformat()
+    with outbound.Ledger() as ledger:
+        edition = ledger.thread("portfolio")["daily_editions"][-1]
+        edition["composition"].update({"insufficient": ["7"],
+                                       "carried": {"3": (CUT - timedelta(hours=80)).isoformat()}})
+    # Task 7 comes back from the window it was missed in; task 3 is past the limit.
+    assert daily.carried_tasks(DAY, CUT) == {"7": start}
+    seen = []
+
+    def packet(moment, *, snapshot, start, carried=None):
+        seen.append(carried)
+        raise ValueError("source unreadable")
+
+    with mock.patch.object(daily, "source_packet", side_effect=packet):
+        quiet(lambda: daily.maybe_send(CUT))
+    assert seen == [{"7": start}]
+
+
+def test_gap_line_follows_the_owner_questions():
+    data = {"questions": [{"question": "Выбрать?", "recommendation": "Да.", "tradeoff": "Час."}],
+            "extras": ["Новость"], "rows": [], "plans": [], "outcomes": [], "removed": [],
+            "waiting": [], "waiting_count": 0, "quiet": False,
+            "gap": "Не подтверждена доставка письма по одной работе."}
+    plain = daily.render_plain(data).splitlines()
+    assert plain[3].startswith("Не сверено: Не подтверждена доставка")
+    assert plain[3].endswith("Вернётся в следующую оперативку.")
+    assert plain[5] == "Главное"
+    assert "class=gap" in daily.render_html(data)

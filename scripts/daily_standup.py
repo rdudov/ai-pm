@@ -95,6 +95,33 @@ def window_start(day: date, cut: datetime) -> datetime:
     return cut - timedelta(hours=24)
 
 
+CARRY_LIMIT = timedelta(hours=72)
+
+
+def carried_tasks(day: date, cut: datetime) -> dict[str, str]:
+    """Tasks the last edition before this date could not reconcile.
+
+    Each comes back with the start of the window it was missed in, so its
+    result still reaches the owner; after CARRY_LIMIT it is dropped.
+    """
+    with outbound.Ledger() as ledger:
+        editions = ledger.thread("portfolio").get("daily_editions", [])
+    for edition in reversed(editions):
+        known = edition_day(edition)
+        if known is not None and known >= day:
+            continue
+        composition = edition.get("composition") or {}
+        result = dict(composition.get("carried") or {})
+        since = (composition.get("activity_window") or {}).get("start")
+        for key in composition.get("insufficient") or []:
+            if since:
+                result[str(key)] = min(result.get(str(key), since), since,
+                                       key=standup_activity.instant)
+        return {key: value for key, value in result.items()
+                if standup_activity.instant(value) >= cut - CARRY_LIMIT}
+    return {}
+
+
 def product_names() -> list[str]:
     """The product table of the task system (products.json), in its own order."""
     path = product_memory.tasks_repo() / "products.json"
@@ -107,7 +134,7 @@ def product_names() -> list[str]:
 
 
 def source_packet(moment: datetime, *, snapshot: Path | None = None,
-                  start: datetime | None = None) -> dict:
+                  start: datetime | None = None, carried: dict[str, str] | None = None) -> dict:
     value = startup_context.packet()
     with outbound.Ledger() as ledger:
         recent = [letter for entry in ledger.data.get("threads", {}).values()
@@ -122,7 +149,7 @@ def source_packet(moment: datetime, *, snapshot: Path | None = None,
               "wake_health": wake_health(),
               "regular_jobs": regular_jobs.collect(moment),
               "daily_activity": standup_activity.collect(moment, str(DAY_ZONE), snapshot=snapshot,
-                                                         start=start),
+                                                         start=start, carried=carried),
               "products": product_names(),
               "recent_letters": startup_context.fit(
                   recent, startup_context.reference(recent, str(outbound.LEDGER)),
@@ -309,6 +336,7 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 "takeaway":"краткий вывод для ячейки Из плана или Сверх плана"}}]}}],
 "extras":["важная новость"],"removed":[],"waiting":["понятное важное ожидание"],
 "waiting_count":0,"quiet":false,
+"gap":"строка пробела при insufficient, иначе пусто",
 "questions":[{{"question":"выбор","recommendation":"совет","tradeoff":"цена"}}]}}
 Порядок: решения владельца (вопросы), главное (до трёх), таблица по продуктам,
 ожидания и снятое. Колонки: Работа | Из плана | Сверх плана | Дальше → результат | Срок.
@@ -356,7 +384,8 @@ python3 scripts/standup_activity.py{snapshot_option} --source 'точный ад
 каждый найденный исход повторяется. У остальных dispositions results:[].
 Для каждого результата нужно датированное действие И его конкретный итог в общем окне
 daily_activity.window (начало открыто, конец включён; это сутки выпуска от конца
-прошлого полного выпуска до 08:00 МСК, не дата создания).
+прошлого полного выпуска до 08:00 МСК, не дата создания); у кандидата с
+window_start окно начинается с window_start.
 Отрицательный опыт, частичный результат, проверка/установка продакта, доставка,
 давняя или дочерняя задача, остановка после работы и работа без прогона тоже могут
 дать результат. Событие прогона само по себе этого не доказывает. at — точное время
@@ -386,6 +415,10 @@ daily_activity.window (начало открыто, конец включён; �
 no_change требует подтверждённое отсутствие результата за окно;
 outside_scope — принадлежность исключённой области.
 Если факт не удаётся установить, insufficient: неполноту нельзя выдавать за тишину.
+insufficient не останавливает выпуск: его работа не входит в итоги, а в gap одной
+строкой до 300 знаков назови, по каким работам сверка не сложилась и что это меняет;
+программа добавит, что они вернутся в следующую оперативку. Без insufficient gap пуст.
+Кандидат с window_start прошёл прежнюю оперативку пробелом: его окно начинается там.
 Потом сравни отдельные исходы с первичным текстом. Если два источника подтверждают
 одно и то же действие, вывод и существенные оговорки, свяжи с обзором один исход.
 У второго в results укажи duplicate_of с id именно этого результата и
@@ -690,6 +723,8 @@ def validate_compact(data: dict) -> None:
         raise ValueError("Нужен признак тихого дня")
     for key, limit in (("intro", 150), ("headline", 150)):
         bounded(data.get(key), limit)
+    if data.get("gap"):
+        bounded(data["gap"], 300)
     if not isinstance(data.get("waiting"), list) or len(data["waiting"]) > 5:
         raise ValueError("Ожидания: максимум пять важных пунктов")
     for text in data["waiting"]:
@@ -755,6 +790,13 @@ def plan_snapshot_line(data: dict) -> str:
     return ""
 
 
+def gap_line(data: dict) -> str:
+    """Work the edition could not reconcile; it returns in the next edition."""
+    if not isinstance(data.get("gap"), str) or not data["gap"].strip():
+        return ""
+    return f"Не сверено: {data['gap'].strip()} Вернётся в следующую оперативку."
+
+
 def unchanged_line(unchanged: list[str]) -> str:
     return "Без изменений: " + ", ".join(unchanged) + "." if unchanged else ""
 
@@ -769,6 +811,8 @@ def render_plain(data: dict) -> str:
         parts += ["Нужно от вас"] + [
             f"{i}. {q['question']} Рекомендую: {q['recommendation']} Цена: {q['tradeoff']}"
             for i, q in enumerate(data['questions'], 1)] + [""]
+    if gap := gap_line(data):
+        parts += [gap, ""]
     if data['extras']:
         parts += ["Главное"] + [f"- {x}" for x in data['extras']] + [""]
     groups, unchanged = product_groups(data)
@@ -801,6 +845,8 @@ def render_html(data: dict) -> str:
             content += '<h2>Нужно от вас</h2><ol>' + ''.join(
                 f"<li>{escape(q['question'])} Рекомендую: {escape(q['recommendation'])} Цена: {escape(q['tradeoff'])}</li>"
                 for q in data['questions']) + '</ol>'
+        if gap := gap_line(data):
+            content += f'<p class=gap>{escape(gap)}</p>'
         if data['extras']:
             content += '<h2>Главное</h2><ul>' + ''.join(f'<li>{escape(x)}</li>' for x in data['extras']) + '</ul>'
         groups, unchanged = product_groups(data)
@@ -890,15 +936,17 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         return record_failure(moment, "delivery",
                               "почтовая дверь недоступна — оперативка не собиралась")
     start = window_start(day, cut) if moment >= cut else None
+    carried = carried_tasks(day, cut)
     if not force and clock() >= compose_until - MIN_COMPOSE:
         # No time left for a full composition: the available part goes now.
-        return send_partial(moment, day, event_id, start, pending)
+        return send_partial(moment, day, event_id, start, pending, carried)
     stage = "sources"
     try:
         with tempfile.TemporaryDirectory(prefix="daily-standup-sources-") as directory:
             snapshot = Path(directory)
             # A forced run before 08:00 reads up to its own moment.
-            packet = source_packet(cut if start else moment, snapshot=snapshot, start=start)
+            packet = source_packet(cut if start else moment, snapshot=snapshot, start=start,
+                                   carried=carried)
             packet["previous_editions"] = edition_context(previous_editions(legacy_path), snapshot=snapshot)
             verify_edition_sources(packet["previous_editions"], snapshot=snapshot)
             if mechanically_empty(packet) and not any(x.get("plans") for x in packet["previous_editions"][-1:]):
@@ -912,6 +960,8 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
             if packet.get("daily_activity") is not None:
                 data["activity_window"] = packet["daily_activity"]["window"]
             place_products(data, packet.get("products", []))
+            data["carried"] = {key: value for key, value in carried.items()
+                               if key in data.get("insufficient", [])}
             labels = {x["id"]: x["product"] for x in
                       (packet["previous_editions"][-1]["plans"] if packet["previous_editions"] else [])}
             for row in data["outcomes"]:
@@ -933,7 +983,7 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         if (force or clock() < compose_until - MIN_COMPOSE
                 or clock() + timedelta(seconds=thread_tick.LETTER_TIMEOUT) > moment + TICK_LIMIT):
             return failure
-        return send_partial(moment, day, event_id, start, failure)
+        return send_partial(moment, day, event_id, start, failure, carried)
     if packet.get("wake_health"):
         # Persistent failures are waits, never completed work.
         data["waiting"].append("Ждём восстановления фоновых проверок.")
@@ -964,7 +1014,7 @@ GAP_CAUSES = {
 
 
 def send_partial(moment: datetime, day: date, event_id: str, start: datetime | None,
-                 failure: dict | None) -> dict:
+                 failure: dict | None, carried_tasks: dict[str, str] | None = None) -> dict:
     """The available part of the edition by the deadline, with the gap named.
 
     The model writes it from these facts under the common style text
@@ -1012,6 +1062,7 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
     except (startup_context.InputLimitError, OSError, ValueError, KeyError, TypeError):
         pass
     composition = {"partial": True, "gap": facts, "plans": carried,
+                   "carried": carried_tasks or {},
                    "uncovered_since": start.isoformat() if start else None}
     delivery = thread_tick.written_letter(
         "portfolio", "daily",
