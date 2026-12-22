@@ -183,9 +183,6 @@ def letter(data: dict) -> _Out:
             out.items([f"{PRIORITIES[row['priority']][0]} {row['line']}"
                        + (f" ({progress_text(row['progress'])})" if row.get("progress") else "")
                        + f" [{STATES[row['state']][0]}]" for _, row in shown])
-        done = [row["work"] for i, row in rows if row["state"] == "done" and i not in told]
-        if done:
-            out.para("Сделано: " + "; ".join(done) + ".")
     if data["deviations"]:
         out.head("Отклонения")
         out.items([x["text"] for x in data["deviations"]])

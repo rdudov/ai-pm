@@ -574,7 +574,9 @@ def test_prior_result_without_future_action_stays_in_yesterday_column():
     value = letter({'plans':[], 'outcomes':[{'id':'prior','status':'получилось','detail':'Итог закрыт'}],
                     'rows':[{'work':'Законченная проверка','outcome_ids':['prior'],'plan_indexes':[],'state':'done'}],
                     'intro':'', 'headline':'Итог', 'quiet':False, 'questions':[], 'removed':[]})
-    assert 'Сделано: Законченная проверка.' in daily.render_plain(value)
+    body = daily.render_plain(value)
+    assert 'сделано 1' in body and 'Законченная проверка' not in body
+    assert 'Законченная проверка' in daily.standup_letter.render_attachment(value, '15.12.2026')
     assert daily.standup_letter.render_attachment(value, '15.12.2026').count('✓ Итог закрыт') == 1
     assert daily.standup_letter.row_facts(value, value['rows'][0]) == ['✓ Итог закрыт', '', '', '']
 
