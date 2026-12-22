@@ -1086,3 +1086,24 @@ class Sender(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_task_delivery_counts_ledger_and_sent_store_receipts(tmp_path):
+    import hashlib
+    task = tmp_path / "task"
+    (task / "deliverables").mkdir(parents=True)
+    for name, body in (("a.html", b"a"), ("b.md", b"b"), ("c.xlsx", b"c")):
+        (task / "deliverables" / name).write_bytes(body)
+    (task / "deliverables" / "manifest.json").write_text(
+        json.dumps({"deliverables": ["a.html", "b.md", "c.xlsx"]}), encoding="utf-8")
+    sha = {name: hashlib.sha256(body).hexdigest() for name, body in
+           (("a.html", b"a"), ("b.md", b"b"))}
+    ledger = tmp_path / "outbound.json"
+    ledger.write_text(json.dumps({"threads": {"process": {"delivered_events": {
+        f"attachment:{sha['a.html']}": {"message_id": "m1"}}}}}), encoding="utf-8")
+    sent = tmp_path / "sent" / "m2"
+    sent.mkdir(parents=True)
+    (sent / "metadata.json").write_text(json.dumps(
+        {"attachments": [{"filename": "b.md", "sha256": sha["b.md"]}]}), encoding="utf-8")
+    report = outbound.task_delivery(task, outbound.delivered_attachments(ledger, tmp_path / "sent"))
+    assert report == {"delivered": ["a.html", "b.md"], "undelivered": ["c.xlsx"]}

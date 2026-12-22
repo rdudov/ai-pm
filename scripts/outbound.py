@@ -293,3 +293,70 @@ class Ledger:
         entry.setdefault("delivered_events", {})
         entry.setdefault("instructions", [])
         return entry
+
+
+def delivered_attachments(ledger_path: Path | None = None,
+                          sent_store: Path | None = None) -> set[str]:
+    """sha256 of every attachment with a successful mail receipt.
+
+    Two receipts count, both written only after Gmail accepted the message:
+    this ledger's `attachment:<sha256>` events (every door that sends through
+    `thread_tick.deliver`) and the attachment list the mail client stores for
+    each sent message (any sender using the product mailbox directly).
+    """
+    digests: set[str] = set()
+    try:
+        data = json.loads(Path(ledger_path or LEDGER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    for entry in (data.get("threads") or {}).values():
+        for event_id in (entry.get("delivered_events") or {}):
+            if str(event_id).startswith("attachment:"):
+                digests.add(str(event_id).split(":", 1)[1])
+    if sent_store is None:
+        import product_memory  # noqa: PLC0415 - only the command needs the task root
+        sent_store = (product_memory.tasks_repo() / ".state" / "gmail"
+                      / "product-owner" / "sent")
+    for metadata in Path(sent_store).glob("*/metadata.json"):
+        try:
+            attachments = json.loads(metadata.read_text(encoding="utf-8")).get("attachments")
+        except (OSError, ValueError, AttributeError):
+            continue
+        for item in attachments if isinstance(attachments, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("sha256"), str):
+                digests.add(item["sha256"])
+    return digests
+
+
+def task_delivery(task_dir: Path, digests: set[str]) -> dict:
+    """Which registered deliverables of a task reached the owner by mail."""
+    import hashlib  # noqa: PLC0415
+
+    box = Path(task_dir) / "deliverables"
+    try:
+        names = json.loads((box / "manifest.json").read_text(encoding="utf-8")).get("deliverables")
+    except (OSError, ValueError, AttributeError):
+        names = []
+    delivered, undelivered = [], []
+    for name in names if isinstance(names, list) else []:
+        try:
+            digest = hashlib.sha256((box / str(name)).read_bytes()).hexdigest()
+        except OSError:
+            undelivered.append(str(name))
+            continue
+        (delivered if digest in digests else undelivered).append(str(name))
+    return {"delivered": delivered, "undelivered": undelivered}
+
+
+def main(argv: list[str]) -> int:
+    """`outbound.py delivered TASK_DIR`: the delivery question of the finish check."""
+    if len(argv) != 2 or argv[0] != "delivered":
+        print("usage: outbound.py delivered TASK_DIR", file=sys.stderr)
+        return 2
+    report = task_delivery(Path(argv[1]), delivered_attachments())
+    print(json.dumps(report, ensure_ascii=False))
+    return 0 if not report["undelivered"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

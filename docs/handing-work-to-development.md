@@ -1,10 +1,10 @@
-> С 15 декабря 2026 продакт работает на `gpt-6.3-astra` high, автор Codex —
-> на `gpt-6.2-sol` high. Временная проверка по решению от 1 октября использует
-> `gpt-6-astra` high в отдельной свежей read-only сессии
-> (`isolated_same_provider`). Companion
-> передаёт существующую assurance configuration и точную модель для review,
-> product-review, statement-review и review-candidate. Старые привязки меняются
-> штатным повторным допуском автора; исторические результаты не переименовываются.
+> С 22 декабря 2026 обычного автора проверяет другой провайдер по настройке
+> установки `skills/task-runner/scripts/review_pairing.json` в Companion:
+> автора Codex — Claude (Opus), автора Claude — Codex на `gpt-6-astra` high; при
+> недоступном по пробе запуска другом провайдере — свежая read-only сессия того
+> же, и запись называет причину. Задачи, допущенные раньше по
+> `isolated_same_provider` Codex↔Codex, проверяются так, как были допущены.
+> Statement-review и dev-pipeline по-прежнему на Codex Astra.
 
 
 # Как отдавать работу в разработку
@@ -28,9 +28,11 @@
 бюджет, последний круг, работающих владельцев и отдельное рабочее дерево.
 
 Автор стандартного профиля запускается одной командой: `task_runner.py author
-TASK --repo REPO --runner codex --reviewer-runner codex --assurance-config
-skills/task-runner/scripts/codex_astra_assurance.json`. Другого входа для
-автора нет. У него полный доступ к диску и сети без запросов разрешения, как у
+TASK --repo REPO --runner codex|claude` (для Claude добавь `--model
+claude-opus-5-5`, если нужен не Opus по умолчанию установки). Проверяющего
+выбирает Companion по `review_pairing.json`; `--reviewer-runner` и
+`--assurance-config` не передавай. Другого входа для автора нет. Конец каждого
+прогона будит сессию tmux, из которой его запустили (навык `coordinator`). У него полный доступ к диску и сети без запросов разрешения, как у
 `codex-full`. `REPO` — собственная рабочая копия задачи (клон или рабочее
 дерево), а не общая установленная копия: общую запускатель может не отдать из-за
 чужой незакрытой записи. Общей подписи Git у пользователя служб нет, поэтому
@@ -41,10 +43,12 @@ skills/task-runner/scripts/codex_astra_assurance.json`. Другого вход�
 `task_runner.py start TASK --workflow dev-pipeline --repo REPO`. Автор Codex
 работает на `gpt-6.2-sol` high по умолчанию. Передавай `--model` только для
 явного выбора.
-Проверка: `task_runner.py review TASK` (без --repo и без подмены на start),
-связанная свежая read-only Astra/high. Точные параметры
-текущей установленной команды уточняй через её `--help` только при запуске.
-Недоступная проверка останавливает работу. При возврате сохраняй семью пары,
+Проверка: `task_runner.py review TASK` (без --repo и без подмены на start):
+запускатель снова пробует другой провайдер и запускает его только на чтение,
+а при его недоступности — свежую read-only сессию того же провайдера с
+причиной в записи. Точные параметры текущей установленной команды уточняй
+через её `--help` только при запуске. Если не запускается ни один, работа
+останавливается. При возврате сохраняй семью пары,
 прими/оспорь замечания, запиши план и передай конкретный исправленный кандидат.
 После старта проверь cwd, допуск, progress/status, завершение и публикацию.
 Принятое устанавливает продакт с сохранением данных, перезапуском и живой
@@ -113,8 +117,7 @@ read-only, автор Codex не может ни закоммитить, ни о
 
 ```bash
 .venv/bin/python skills/task-runner/scripts/task_runner.py author tasks/<id>-<слаг> \
-  --repo <репозиторий> --runner codex --reviewer-runner codex \
-  --assurance-config <Companion>/skills/task-runner/scripts/codex_astra_assurance.json
+  --repo <репозиторий> --runner codex
 ```
 
 При прямой диагностике установленного движка через `-m` задай
