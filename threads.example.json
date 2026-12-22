@@ -38,7 +38,7 @@
     }
   },
   "server_sweep": {
-    "comment": "Weekly sweep (scripts/server_sweep.py), run by the process tick on the first firing at or after weekday/hour (0 = Monday, local zone of the standup). Hosts: empty ssh = this machine; each ssh entry is one hop. Product units come from the task system's products.json; health_units adds the rest. backup.important: globs of important data per host, judged against the backup policy roots and the borg script's paths. robot_letters: the trading robot's saved daily letters, read for signals without orders.",
+    "comment": "Weekly sweep (scripts/server_sweep.py), run by the process tick on the first firing at or after weekday/hour (0 = Monday, local zone of the standup). Hosts: empty ssh = this machine; each ssh entry is one hop. Product units come from the task system's products.json; health_units adds the rest. backup.important: globs of important data per host, judged against the backup policy roots and the borg script's paths. robot_letters: the trading robot's saved daily letters, read for signals without orders; expected: bets whose refusal codes are intended, each with the decision that made them so (any other reason is a failure).",
     "weekday": 0,
     "hour": 11,
     "disk_percent": 85,
@@ -127,7 +127,14 @@
     "robot_letters": {
       "host": "prod",
       "glob": "/opt/projects/robot/logs/daily-report-*.txt",
-      "days": 7
+      "days": 7,
+      "expected": [
+        {
+          "bet": "retired-bet-id",
+          "codes": ["entry_disabled"],
+          "decision": "task 1234: the bet only manages positions it already holds"
+        }
+      ]
     }
   }
 }

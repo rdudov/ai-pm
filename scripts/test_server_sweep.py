@@ -407,6 +407,38 @@ def test_the_robot_is_healthy_only_when_signals_became_orders(monkeypatch):
     assert any("N7-GD" in what and "new_five_money_incomplete" in what for what in whats)
 
 
+def test_a_named_reason_is_not_health_unless_the_installation_expects_it(monkeypatch):
+    # 05.12: five N7-Si signals, no order, the robot named
+    # new_five_money_incomplete -- the owner called that a failure.
+    now = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+    text = robot_letter("2026-12-21", [
+        ("N7-Si", "Дала сигнал на вход; заявка не отправлена",
+         "с 09:04 до 14:16 МСК: new_five_money_incomplete (причина не переведена)"),
+        ("t661:ED:vol_router", "Дала сигнал на вход; заявка не отправлена",
+         "в 06:10 МСК: entry_disabled (причина не переведена)")])
+    monkeypatch.setattr(sweep, "run", fake_remote([("python3", text)]))
+    expected = [{"bet": "t661:ED:vol_router", "codes": ["entry_disabled"], "decision": "1609: только выход"}]
+    conf = {"host": "83", "glob": "/x/*.txt", "expected": expected}
+    facts, listed = sweep.robot_letters(conf, {"ssh": ["83"]}, now)
+    assert facts["healthy"] is False
+    by_bet = {bet: entry for entry in listed for bet in ("N7-Si", "t661:ED:vol_router") if f" · {bet} · " in entry["what"]}
+    assert by_bet["N7-Si"]["expected"] is False
+    assert by_bet["t661:ED:vol_router"]["expected"] is True
+    assert "задуманный отказ: 1609: только выход" in by_bet["t661:ED:vol_router"]["what"]
+
+    only_expected = robot_letter("2026-12-21", [("t661:ED:vol_router", "Дала сигнал на вход; заявка не отправлена",
+                                                 "в 06:10 МСК: entry_disabled (причина не переведена)")])
+    monkeypatch.setattr(sweep, "run", fake_remote([("python3", only_expected)]))
+    assert sweep.robot_letters(conf, {"ssh": ["83"]}, now)[0]["healthy"] is True
+    # The same code for another bet, or another code with it, is not expected.
+    mixed = robot_letter("2026-12-21", [("t661:ED:vol_router", "Дала сигнал на вход; заявка не отправлена",
+                                         "в 06:10 МСК: entry_disabled, risk_rejected")])
+    monkeypatch.setattr(sweep, "run", fake_remote([("python3", mixed)]))
+    assert sweep.robot_letters(conf, {"ssh": ["83"]}, now)[0]["healthy"] is False
+    monkeypatch.setattr(sweep, "run", fake_remote([("python3", only_expected)]))
+    assert sweep.robot_letters({**conf, "expected": []}, {"ssh": ["83"]}, now)[0]["healthy"] is False
+
+
 def test_a_missing_letter_or_a_halt_is_not_health(monkeypatch):
     now = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
     monkeypatch.setattr(sweep, "run", fake_remote([("python3", robot_letter("2026-12-18", [], halted=True))]))
