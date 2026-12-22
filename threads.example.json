@@ -36,5 +36,82 @@
         "/path/to/example-platform"
       ]
     }
+  },
+  "server_sweep": {
+    "comment": "Weekly sweep (scripts/server_sweep.py), run by the process tick on the first firing at or after weekday/hour (0 = Monday, local zone of the standup). Hosts: empty ssh = this machine; each ssh entry is one hop. Product units come from the task system's products.json; health_units adds the rest.",
+    "weekday": 0,
+    "hour": 11,
+    "disk_percent": 85,
+    "tmux_idle_hours": 48,
+    "hosts": {
+      "dev": {
+        "temporary_dirs": [
+          "/tmp",
+          "/var/tmp"
+        ],
+        "remove_owner": "agent",
+        "tmux": true
+      },
+      "prod": {
+        "ssh": [
+          "prod"
+        ],
+        "temporary_dirs": [
+          "/tmp",
+          "/var/tmp"
+        ]
+      },
+      "backup": {
+        "ssh": [
+          "prod",
+          "root@backup.example"
+        ],
+        "read_only": true
+      }
+    },
+    "repositories": [
+      "/opt/projects/*",
+      "/home/agent/*"
+    ],
+    "preservation": {
+      "host": "prod",
+      "unit": "git-preservation@prod.service"
+    },
+    "backup": {
+      "jobs": [
+        "backup-prod",
+        "backup-dev"
+      ],
+      "borg": {
+        "host": "dev",
+        "repo": "/srv/backup/borg",
+        "glob": "dev-*",
+        "restore_probe": [
+          "/etc/hostname"
+        ]
+      },
+      "store": {
+        "host": "backup",
+        "directories": [
+          "/opt/backups/prod"
+        ],
+        "receipts": "/root/*-restore-receipt-*.json",
+        "fresh_hours": 36
+      },
+      "policy": "/usr/local/lib/cumulative-backup/backup-sources.json",
+      "policy_hosts": [
+        "prod"
+      ]
+    },
+    "health_units": {
+      "dev": {
+        "voice": [
+          "voice.service"
+        ]
+      }
+    },
+    "health_jobs": [
+      "daily-letter"
+    ]
   }
 }

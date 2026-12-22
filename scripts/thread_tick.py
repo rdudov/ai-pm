@@ -79,6 +79,7 @@ import process_map_recorder  # noqa: E402
 import startup_context  # noqa: E402
 import task_news  # noqa: E402
 import runner_contract  # noqa: E402
+import server_sweep  # noqa: E402
 import wake_shadow  # noqa: E402
 from process_map_schema import run_entrypoint  # noqa: E402
 from process_map_state import RUNNER_SCRIPTS, TERMINAL, _file_sha256, tunable  # noqa: E402
@@ -1436,6 +1437,18 @@ def main() -> int:
             daily_failure = daily_result["reason"]
             print(f"утренняя оперативка не доставлена: {daily_failure}", file=sys.stderr)
 
+    # The weekly sweep of the machines rides the same timer: its first firing at
+    # or after the configured weekday and hour of a week without a sweep. It
+    # runs after the standup so it never delays the morning letter, and its own
+    # letter goes through `written_letter` like every letter code owes.
+    sweep_result = stored.get("server_sweep")
+    if args.thread == "process" and not args.dry_run:
+        sweep_result = server_sweep.maybe_run(
+            moment, previous=stored.get("server_sweep"),
+            letter=lambda about, facts, event_id: written_letter(
+                args.thread, "sweep", about, facts, moment,
+                event_id=event_id, selected_by="server_sweep"))
+
     # Before anything is observed, because a broken contract with the runner is
     # what makes the observation itself worthless — and it comes first so the
     # alarm is already out even if `build` then dies on that very name.
@@ -1458,6 +1471,12 @@ def main() -> int:
     if (current.get("daily_failure")
             and current["daily_failure"] != previous.get("daily_failure")):
         events.append("Оперативка не собрана или не доставлена: " + daily_failure)
+    if (args.thread == "process" and sweep_result and sweep_result.get("at") == now
+            and sweep_result.get("new")):
+        # What the sweep could not remove itself is the product owner's work:
+        # repairs first, then the owner's questions (AGENTS.md).
+        events.append(f"Недельный обход: новых пунктов {sweep_result['new']}, "
+                      f"всего в списке {sweep_result['listed']} — {sweep_result['report']}")
 
     # Before the idle test and before the wake-up decision: a goal is the memory
     # this process does not have, and «что стоит по цели» is a reason to wake up
@@ -1536,6 +1555,7 @@ def main() -> int:
             # A daily failure must stay visible without suppressing the normal
             # thread observation that tells the user what else happened.
             "daily_standup": daily_result,
+            "server_sweep": sweep_result,
             # What this check saw and what came of it, at the moment of the
             # check. When the *next* one falls is deliberately not here: this
             # process is the service paired with the timer, so the only instant

@@ -23,5 +23,19 @@ def whole_day_open(request, monkeypatch):
     monkeypatch.setattr(daily_standup, "DEADLINE", time(23, 59))
 
 
+@pytest.fixture(autouse=True)
+def no_real_sweep(request, monkeypatch):
+    """A tick under test never sweeps the real machines of the installation.
+
+    `thread_tick.main` for `process` runs the weekly sweep when the
+    installation configures one; outside its own tests that would remove real
+    files with the test's fakes in place.
+    """
+    if request.module.__name__ == "test_server_sweep":
+        return
+    import server_sweep
+    monkeypatch.setattr(server_sweep, "maybe_run", lambda moment, previous, letter: previous or {})
+
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "installed_hours: keep the installed 08:00/10:30 Moscow hours")
