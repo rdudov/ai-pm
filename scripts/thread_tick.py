@@ -12,6 +12,8 @@ Transitions that wake the product owner:
   - a repository the thread owns moved to a new commit
   - a task's recorded start condition became met, so it is startable now
   - a decision recorded on a task is still not carried out
+  - on the `process` direction: model keys charged outside the products' logs,
+    or a low balance under the running products (`spend_watch`)
 
 Those two last ones exist because the first four could not answer «что теперь
 можно запускать». On 2026-08-06 task 831 named its condition in a sentence —
@@ -80,6 +82,7 @@ import startup_context  # noqa: E402
 import task_news  # noqa: E402
 import runner_contract  # noqa: E402
 import server_sweep  # noqa: E402
+import spend_watch  # noqa: E402
 import wake_shadow  # noqa: E402
 from process_map_schema import run_entrypoint  # noqa: E402
 from process_map_state import RUNNER_SCRIPTS, TERMINAL, _file_sha256, tunable  # noqa: E402
@@ -1449,6 +1452,12 @@ def main() -> int:
                 args.thread, "sweep", about, facts, moment,
                 event_id=event_id, selected_by="server_sweep"))
 
+    # Spend on the model keys outside the products' own logs, and a low
+    # balance under the running products, wake the product owner the same way.
+    spend_result = stored.get("spend_watch")
+    if args.thread == "process" and not args.dry_run:
+        spend_result = spend_watch.maybe_check(moment, previous=stored.get("spend_watch"))
+
     # Before anything is observed, because a broken contract with the runner is
     # what makes the observation itself worthless — and it comes first so the
     # alarm is already out even if `build` then dies on that very name.
@@ -1476,6 +1485,9 @@ def main() -> int:
         # The sweep decides what wakes the product and how often: its new
         # items, or its own failure, at most once a week.
         events.append(sweep_result["event"])
+    if (args.thread == "process" and spend_result and spend_result.get("at") == now
+            and spend_result.get("event")):
+        events.append(spend_result["event"])
 
     # Before the idle test and before the wake-up decision: a goal is the memory
     # this process does not have, and «что стоит по цели» is a reason to wake up
@@ -1555,6 +1567,7 @@ def main() -> int:
             # thread observation that tells the user what else happened.
             "daily_standup": daily_result,
             "server_sweep": sweep_result,
+            "spend_watch": spend_result,
             # What this check saw and what came of it, at the moment of the
             # check. When the *next* one falls is deliberately not here: this
             # process is the service paired with the timer, so the only instant

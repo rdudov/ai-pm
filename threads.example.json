@@ -37,6 +37,15 @@
       ]
     }
   },
+  "spend_watch": {
+    "comment": "Spend watch (scripts/spend_watch.py), run by the process tick every every_minutes: today's (UTC) charge on each product's OpenRouter key against the OpenRouter cost its own llm_calls log accounts for, and the account balance read with the key of balance_product. Wakes the product once a UTC day per kind when the unlogged difference over all products exceeds unlogged_daily_usd or the balance is below low_balance_usd. products: name -> installation directory holding .env and bot_data on the host reached through ssh.",
+    "every_minutes": 60,
+    "unlogged_daily_usd": 5,
+    "low_balance_usd": 5,
+    "ssh": ["prod"],
+    "balance_product": "assistant",
+    "products": {"assistant": "/path/to/assistant"}
+  },
   "server_sweep": {
     "comment": "Weekly sweep (scripts/server_sweep.py), run by the process tick on the first firing at or after weekday/hour (0 = Monday, local zone of the standup). Hosts: empty ssh = this machine; each ssh entry is one hop. Product units come from the task system's products.json; health_units adds the rest. backup.important: globs of important data per host, judged against the backup policy roots and the borg script's paths. robot_letters: the trading robot's saved daily letters, read for signals without orders; a signal without an order is a failure unless the composition the robot runs switches that bet's entry off (entry_enabled false), read on the robot's machine by its own loader from the arguments of composition.unit.",
     "weekday": 0,
