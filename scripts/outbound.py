@@ -328,8 +328,42 @@ def delivered_attachments(ledger_path: Path | None = None,
     return digests
 
 
-def task_delivery(task_dir: Path, digests: set[str]) -> dict:
-    """Which registered deliverables of a task reached the owner by mail."""
+def telegram_documents(runtime: str, journal: Path | None = None) -> set[str]:
+    """sha256 of every file the named bot runtime delivered to its own person.
+
+    The receipt journal is the task system's bot transport's: it appends a row
+    only after Telegram answered the send with a message id, and names the bot
+    runtime file and whether that runtime also chose the recipient. Only rows
+    where both were the runtime's own choice count here.
+    """
+    if journal is None:
+        import product_memory  # noqa: PLC0415 - only the command needs the task root
+        journal = (product_memory.tasks_repo() / ".state" / "telegram"
+                   / "sent-documents.jsonl")
+    digests: set[str] = set()
+    try:
+        lines = Path(journal).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return digests
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(row, dict) and row.get("runtime") == runtime
+                and row.get("chat") == "runtime_default" and row.get("message_id")
+                and isinstance(row.get("sha256"), str)):
+            digests.add(row["sha256"])
+    return digests
+
+
+def task_delivery(task_dir: Path, digests: set[str],
+                  telegram: set[str] = frozenset(), suffixes: tuple[str, ...] = ()) -> dict:
+    """Which registered deliverables of a task reached the owner.
+
+    A mail receipt counts for every file; a Telegram receipt only for the file
+    kinds (`suffixes`) the installation lets that channel deliver.
+    """
     import hashlib  # noqa: PLC0415
 
     box = Path(task_dir) / "deliverables"
@@ -344,16 +378,38 @@ def task_delivery(task_dir: Path, digests: set[str]) -> dict:
         except OSError:
             undelivered.append(str(name))
             continue
-        (delivered if digest in digests else undelivered).append(str(name))
+        by_telegram = (digest in telegram
+                       and str(name).casefold().endswith(tuple(s.casefold() for s in suffixes)))
+        (delivered if digest in digests or by_telegram else undelivered).append(str(name))
     return {"delivered": delivered, "undelivered": undelivered}
 
 
 def main(argv: list[str]) -> int:
-    """`outbound.py delivered TASK_DIR`: the delivery question of the finish check."""
-    if len(argv) != 2 or argv[0] != "delivered":
-        print("usage: outbound.py delivered TASK_DIR", file=sys.stderr)
+    """`outbound.py delivered [--telegram-runtime FILE --telegram-suffix S...] TASK_DIR`.
+
+    The delivery question of the finish check. Which bot runtime may deliver
+    which file kinds is installation data: the product table's `delivery_check`
+    command carries it, and the finish check appends TASK_DIR.
+    """
+    import argparse  # noqa: PLC0415
+
+    parser = argparse.ArgumentParser(prog="outbound.py")
+    parser.add_argument("command", choices=["delivered"])
+    parser.add_argument("--telegram-runtime",
+                        help="bot runtime file whose Telegram receipts count")
+    parser.add_argument("--telegram-suffix", action="append", default=[],
+                        help="file suffix that runtime may deliver; repeatable")
+    parser.add_argument("task_dir", type=Path)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
         return 2
-    report = task_delivery(Path(argv[1]), delivered_attachments())
+    if bool(args.telegram_runtime) != bool(args.telegram_suffix):
+        print("--telegram-runtime and --telegram-suffix go together", file=sys.stderr)
+        return 2
+    telegram = telegram_documents(args.telegram_runtime) if args.telegram_runtime else set()
+    report = task_delivery(args.task_dir, delivered_attachments(), telegram,
+                           tuple(args.telegram_suffix))
     print(json.dumps(report, ensure_ascii=False))
     return 0 if not report["undelivered"] else 1
 
