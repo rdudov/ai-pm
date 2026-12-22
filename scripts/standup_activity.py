@@ -761,11 +761,17 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
         if not isinstance(row.get("reason"), str) or not row["reason"].strip():
             raise ValueError("Каждая оценка требует объяснение по первичным фактам")
         if disposition == "insufficient":
-            # Until 22.12.2026 one such candidate refused the whole letter (six
-            # mornings in a row). Now it is a named gap of the edition and its
-            # task comes back in the next one with this window's start.
+            # A temporary cause only (a source did not answer or was not read
+            # through): the standup retries while there is time, and the last
+            # attempt names it as a gap; its task comes back in the next edition
+            # with this window's start. Work carried that way must be settled
+            # there, so nothing is carried forward silently. A cause no later
+            # window removes is an undated result instead (owner, 22.12.2026).
             if row.get("results"):
                 raise ValueError("Результат разрешён только подтверждённому основанию")
+            if candidates[row["id"]].get("window_start"):
+                raise ValueError("Перенесённая работа сверяется в этом выпуске: result (при "
+                                 "необходимости без подтверждённого времени), no_change или outside_scope")
             gaps.append(candidates[row["id"]]["task_id"])
             continue
         if disposition == "result":
@@ -799,7 +805,13 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
                     or len(indexes) != len(set(indexes))):
                 raise ValueError("Каждый результат требует собственные цитаты датировки и итога")
             evidence = [citations[index] for index in indexes]
-            if index in intervals:
+            if "undated" in result:
+                # Its time cannot be confirmed and a new window will not change
+                # that: it is reported once, marked, instead of held or dropped.
+                if (not isinstance(result["undated"], str) or not result["undated"].strip()
+                        or "at" in result or index in intervals):
+                    raise ValueError("Результат без подтверждённого времени требует причину вместо at и interval")
+            elif index in intervals:
                 path, bounds = intervals[index]
                 validate_interval(records[path], bounds, evidence, unit, start, end)
             elif not isinstance(result.get("at"), str):

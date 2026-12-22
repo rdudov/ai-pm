@@ -264,8 +264,10 @@ def test_unreconciled_work_returns_in_the_next_edition_with_its_window(home):
         edition = ledger.thread("portfolio")["daily_editions"][-1]
         edition["composition"].update({"insufficient": ["7"],
                                        "carried": {"3": (CUT - timedelta(hours=80)).isoformat()}})
-    # Task 7 comes back from the window it was missed in; task 3 is past the limit.
-    assert daily.carried_tasks(DAY, CUT) == {"7": start}
+    # Task 7 comes back from the window it was missed in; task 3, carried on by a
+    # partial edition, is not dropped however old it is.
+    carried = {"7": start, "3": (CUT - timedelta(hours=80)).isoformat()}
+    assert daily.carried_tasks(DAY, CUT) == carried
     seen = []
 
     def packet(moment, *, snapshot, start, carried=None):
@@ -274,7 +276,7 @@ def test_unreconciled_work_returns_in_the_next_edition_with_its_window(home):
 
     with mock.patch.object(daily, "source_packet", side_effect=packet):
         quiet(lambda: daily.maybe_send(CUT))
-    assert seen == [{"7": start}]
+    assert seen == [carried]
 
 
 def test_gap_line_follows_the_owner_questions():
@@ -287,3 +289,110 @@ def test_gap_line_follows_the_owner_questions():
     assert plain[3].endswith("Вернётся в следующую оперативку.")
     assert plain[5] == "Главное"
     assert "class=gap" in daily.render_html(data)
+
+
+def composed(gap: bool) -> dict:
+    """A composition that passed validation, with or without a temporary gap."""
+    data = {"intro": "", "headline": "Стопы", "questions": [], "extras": ["Стопы проверены"],
+            "rows": [], "plans": [], "outcomes": [], "removed": [], "waiting": [],
+            "waiting_count": 0, "quiet": False, "gap": "", "activity_assessments": []}
+    if gap:
+        data.update(gap="Не дочитан отчёт одной работы.", insufficient=["7"])
+    return data
+
+
+def composing(data):
+    def compose(packet, local_date, **options):
+        return json.loads(json.dumps(data))
+    packet = {"previous_editions": [], "daily_activity": None, "products": [], "wake_health": []}
+    return (mock.patch.object(daily, "source_packet", return_value=packet),
+            mock.patch.object(daily, "edition_context",
+                              return_value=[{"event_id": "daily:2026-12-21", "plans": []}]),
+            mock.patch.object(daily, "verify_edition_sources"),
+            mock.patch.object(daily, "mechanically_empty", return_value=False),
+            mock.patch.object(daily, "compose", side_effect=compose))
+
+
+def test_temporary_gap_retries_while_time_remains_and_mails_nothing(home):
+    with contextlib.ExitStack() as stack:
+        for patch in composing(composed(gap=True)):
+            stack.enter_context(patch)
+        mail = stack.enter_context(mock.patch.object(tick, "send_mail"))
+        result = quiet(lambda: daily.maybe_send(CUT))  # 08:00 МСК
+    assert result["action"] == "fail" and result["code"] == "TemporaryGap"
+    mail.assert_not_called()
+    with outbound.Ledger() as ledger:
+        held = ledger.thread("portfolio")["daily_held"]
+    assert held["event_id"] == "daily:2026-12-22" and "Не сверено" in held["plain"]
+
+
+def test_retry_without_the_gap_sends_the_whole_edition(home):
+    with contextlib.ExitStack() as stack:
+        for patch in composing(composed(gap=True)):
+            stack.enter_context(patch)
+        stack.enter_context(mock.patch.object(tick, "send_mail"))
+        quiet(lambda: daily.maybe_send(CUT))
+    with contextlib.ExitStack() as stack:
+        for patch in composing(composed(gap=False)):
+            stack.enter_context(patch)
+        mail = stack.enter_context(mock.patch.object(tick, "send_mail", return_value="gmail-22"))
+        result = quiet(lambda: daily.maybe_send(CUT + timedelta(minutes=40)))
+    assert result["action"] == "send"
+    assert "Не сверено" not in mail.call_args.args[1]
+    with outbound.Ledger() as ledger:
+        assert "daily_held" not in ledger.thread("portfolio")
+
+
+def test_last_attempt_sends_the_temporary_gap(home):
+    moment = CUT + timedelta(hours=2)  # 10:00: no further full attempt fits
+    with contextlib.ExitStack() as stack:
+        for patch in composing(composed(gap=True)):
+            stack.enter_context(patch)
+        mail = stack.enter_context(mock.patch.object(tick, "send_mail", return_value="gmail-22"))
+        result = quiet(lambda: daily.maybe_send(moment))
+    assert result["action"] == "send" and not result.get("partial")
+    assert "Не сверено: Не дочитан отчёт одной работы. Вернётся в следующую оперативку." in mail.call_args.args[1]
+    with outbound.Ledger() as ledger:
+        edition = ledger.thread("portfolio")["daily_editions"][-1]
+    assert edition["composition"]["insufficient"] == ["7"]  # carried to the next edition
+
+
+def test_held_edition_goes_at_the_deadline_instead_of_a_partial_one(home):
+    with contextlib.ExitStack() as stack:
+        for patch in composing(composed(gap=True)):
+            stack.enter_context(patch)
+        stack.enter_context(mock.patch.object(tick, "send_mail"))
+        quiet(lambda: daily.maybe_send(CUT))
+    with mock.patch.object(daily, "source_packet") as sources, \
+            mock.patch.object(tick, "ask_for_letter") as model, \
+            mock.patch.object(tick, "send_mail", return_value="gmail-22") as mail:
+        result = quiet(lambda: daily.maybe_send(CUT + timedelta(hours=2, minutes=20)))  # 10:20
+    sources.assert_not_called()
+    model.assert_not_called()
+    assert result["action"] == "send" and not result.get("partial")
+    assert "Не сверено" in mail.call_args.args[1]
+
+
+def test_undated_result_is_marked_in_the_table():
+    data = {"outcomes": [], "plans": [], "activity_assessments": [{"results": [
+        {"id": "1/1", "takeaway": "Письмо Саше ушло", "undated": "нет даты Gmail"},
+        {"id": "2/1", "takeaway": "Стопы проверены", "at": "2026-12-22T07:00:00+03:00"}]}],
+        "rows": [{"product": "max", "work": "Почта", "outcome_ids": [], "plan_indexes": [],
+                  "result_ids": ["1/1", "2/1"]}]}
+    [row] = daily.table_rows(data)
+    assert row["cells"][2] == "Письмо Саше ушло (время не подтверждено); Стопы проверены"
+
+
+def test_partial_edition_carries_the_day_traces_without_the_model(home):
+    commits = [{"repository": "/r", "product": "max", "commits": [{"sha": "abc", "at": "x", "subject": "Fix"}]}]
+    tasks = [{"id": "7", "title": "Стопы", "status": "done"}]
+    with mock.patch.object(daily, "repository_commits", return_value=commits) as read_commits, \
+            mock.patch.object(daily, "changed_tasks", return_value=tasks), \
+            mock.patch.object(tick, "ask_for_letter", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(LETTER, ensure_ascii=False), "")) as model, \
+            mock.patch.object(tick, "send_mail", return_value="gmail-22"):
+        quiet(lambda: daily.maybe_send(CUT + timedelta(hours=2, minutes=20)))
+    assert read_commits.call_args.args == (PREVIOUS_END, CUT)
+    facts = json.loads(model.call_args.args[0].split("\n\n", 1)[1])
+    traces = facts["следы_суток_без_сверки"]
+    assert traces["коммиты"] == commits and traces["изменившиеся_задачи"] == tasks

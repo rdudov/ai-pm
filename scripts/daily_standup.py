@@ -47,6 +47,8 @@ MIN_COMPOSE = timedelta(minutes=10)
 # standup's model calls end within this budget; the next tick, 20 minutes
 # later, retries, and the partial edition still fits in the tick that writes it.
 TICK_BUDGET = timedelta(seconds=1500)
+# product-thread@.timer starts a tick every 20 minutes.
+TICK_INTERVAL = timedelta(minutes=20)
 TICK_LIMIT = timedelta(seconds=1840)
 MODEL_TIMEOUT = 1800
 SHADOW_TIMEOUT = 900
@@ -95,14 +97,12 @@ def window_start(day: date, cut: datetime) -> datetime:
     return cut - timedelta(hours=24)
 
 
-CARRY_LIMIT = timedelta(hours=72)
-
-
 def carried_tasks(day: date, cut: datetime) -> dict[str, str]:
     """Tasks the last edition before this date could not reconcile.
 
-    Each comes back with the start of the window it was missed in, so its
-    result still reaches the owner; after CARRY_LIMIT it is dropped.
+    Each comes back with the start of the window it was missed in. The next
+    complete edition must settle it (standup_activity.validate refuses a second
+    gap for it), and a partial edition carries it on, so none is dropped unseen.
     """
     with outbound.Ledger() as ledger:
         editions = ledger.thread("portfolio").get("daily_editions", [])
@@ -117,8 +117,7 @@ def carried_tasks(day: date, cut: datetime) -> dict[str, str]:
             if since:
                 result[str(key)] = min(result.get(str(key), since), since,
                                        key=standup_activity.instant)
-        return {key: value for key, value in result.items()
-                if standup_activity.instant(value) >= cut - CARRY_LIMIT}
+        return result
     return {}
 
 
@@ -401,8 +400,11 @@ window_start окно начинается с window_start.
 индекса дословных цитат одной справки, каждая включает полное значение поля.
 Добавь их и цитату связанного первичного отчёта в evidence_indexes того же результата.
 Для справки в evidence укажи source, quote и sha256 полных прочитанных байтов.
-Границы описывают лишь подтверждённый промежуток. Если время действия неизвестно
-и интервал нельзя доказать внутри окна, оцени основание как insufficient.
+Границы описывают лишь подтверждённый промежуток. Если время действия неизвестно,
+интервал нельзя доказать внутри окна и следующее окно этого не изменит, но действие
+и итог по источникам видны и прежде владельцу не названы, это всё же result:
+вместо at и interval укажи "undated":"почему время не подтверждается".
+Программа допишет к его takeaway «(время не подтверждено)», с пробелом это 24 знака из 90.
 Для доставки Gmail по подтверждённому в отчёте задачи идентификатору открой
 её локальную квитанцию: python3 scripts/standup_activity.py --gmail-receipt TASK PROOF BYTES SHA256 MESSAGE_ID
 (TASK — каталог задачи, PROOF — её первичный отчёт, BYTES и SHA256 — его точные
@@ -411,14 +413,20 @@ window_start окно начинается с window_start.
 этого отчёта с идентификатором, в gmail_receipt скопируй receipt из ответа команды,
 в at — её at. Команда берёт время отправки из исходного заголовка Gmail Date.
 Время проверки относится к отдельному действию. Если команда не подтвердила
-исходный Date, поставь insufficient. Не бери дату из локальной записи или номера.
+исходный Date и повтор этого не изменит, это undated, если отправка видна по отчёту;
+если источник просто не ответил — insufficient.
+Не бери дату из локальной записи или номера.
 no_change требует подтверждённое отсутствие результата за окно;
 outside_scope — принадлежность исключённой области.
-Если факт не удаётся установить, insufficient: неполноту нельзя выдавать за тишину.
-insufficient не останавливает выпуск: его работа не входит в итоги, а в gap одной
-строкой до 300 знаков назови, по каким работам сверка не сложилась и что это меняет;
-программа добавит, что они вернутся в следующую оперативку. Без insufficient gap пуст.
-Кандидат с window_start прошёл прежнюю оперативку пробелом: его окно начинается там.
+insufficient — только временная причина: источник не ответил или не дочитан,
+и повтор сборки может это исправить. Неполноту нельзя выдавать за тишину. Пока до
+срока есть время, программа повторит сборку; на последней попытке работа не входит
+в итоги, а в gap одной строкой до 300 знаков назови, по каким работам сверка не
+сложилась и что это меняет; программа добавит, что они вернутся в следующую
+оперативку. Без insufficient gap пуст. Постоянная причина — не insufficient.
+Кандидат с window_start прошёл прежнюю оперативку пробелом: его окно начинается там,
+и сверить его нужно сейчас — result (с undated при необходимости), no_change или
+outside_scope; insufficient для него не принимается.
 Потом сравни отдельные исходы с первичным текстом. Если два источника подтверждают
 одно и то же действие, вывод и существенные оговорки, свяжи с обзором один исход.
 У второго в results укажи duplicate_of с id именно этого результата и
@@ -656,6 +664,14 @@ STATUS_MARKS = {"получилось": "✓", "частично": "◐", "пе�
 COLUMNS = ("Работа", "Из плана", "Сверх плана", "Дальше → результат", "Срок")
 
 
+UNDATED_MARK = "(время не подтверждено)"
+
+
+def takeaway(result: dict) -> str:
+    """A result whose time no window can confirm is reported once, marked."""
+    return f"{result['takeaway']} {UNDATED_MARK}" if "undated" in result else result["takeaway"]
+
+
 def table_rows(data: dict) -> list[dict]:
     """Each row's product and five cells: what came of yesterday's plan, what
     was done beyond it, and what is next."""
@@ -676,8 +692,8 @@ def table_rows(data: dict) -> list[dict]:
         else:
             matched = set(row.get("outcome_in_results", {}).values())
             visible = [key for key in row.get("result_ids", []) if "stage_of" not in results[key]]
-            planned = [results[key]["takeaway"] for key in visible if key in matched]
-            extra = [results[key]["takeaway"] for key in visible if key not in matched]
+            planned = [takeaway(results[key]) for key in visible if key in matched]
+            extra = [takeaway(results[key]) for key in visible if key not in matched]
             planned += [
                 f"{STATUS_MARKS[outcomes[key]['status']]} {outcomes[key]['detail']}" +
                 (f"; {outcomes[key]['deadline']}; {outcomes[key]['approach']}"
@@ -939,7 +955,7 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
     carried = carried_tasks(day, cut)
     if not force and clock() >= compose_until - MIN_COMPOSE:
         # No time left for a full composition: the available part goes now.
-        return send_partial(moment, day, event_id, start, pending, carried)
+        return send_held_or_partial(moment, day, event_id, start, pending, carried)
     stage = "sources"
     try:
         with tempfile.TemporaryDirectory(prefix="daily-standup-sources-") as directory:
@@ -960,8 +976,6 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
             if packet.get("daily_activity") is not None:
                 data["activity_window"] = packet["daily_activity"]["window"]
             place_products(data, packet.get("products", []))
-            data["carried"] = {key: value for key, value in carried.items()
-                               if key in data.get("insufficient", [])}
             labels = {x["id"]: x["product"] for x in
                       (packet["previous_editions"][-1]["plans"] if packet["previous_editions"] else [])}
             for row in data["outcomes"]:
@@ -983,7 +997,7 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         if (force or clock() < compose_until - MIN_COMPOSE
                 or clock() + timedelta(seconds=thread_tick.LETTER_TIMEOUT) > moment + TICK_LIMIT):
             return failure
-        return send_partial(moment, day, event_id, start, failure, carried)
+        return send_held_or_partial(moment, day, event_id, start, failure, carried)
     if packet.get("wake_health"):
         # Persistent failures are waits, never completed work.
         data["waiting"].append("Ждём восстановления фоновых проверок.")
@@ -991,19 +1005,47 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
     subject = f"Оперативка {local:%d.%m} — {data['headline']}"
     if data["questions"]:
         subject += f" — вопросы к вам ({len(data['questions'])})"
+    edition = {"event_id": event_id, "subject": subject, "plain": plain, "html": html,
+               "daily_edition": {"composition": data, "plans": data["plans"],
+                                 "body": plain, "html": html,
+                                 "previous_event_id": (packet["previous_editions"][-1]["event_id"]
+                                                       if packet["previous_editions"] else None)}}
+    if (data.get("insufficient") and not force
+            and clock() + TICK_INTERVAL + (clock() - moment) <= compose_until):
+        # A temporary cause and time for another full attempt: retry instead of
+        # mailing the gap. The edition is held, so if the retry cannot finish,
+        # this one goes with its gap line rather than a partial edition.
+        with outbound.Ledger() as ledger:
+            ledger.thread("portfolio")["daily_held"] = edition
+        return record_failure(moment, "composition",
+                              "Временная причина: не сверены работы " + ", ".join(data["insufficient"])
+                              + "; повтор до срока", code="TemporaryGap")
+    return deliver_edition(moment, edition)
+
+
+def deliver_edition(moment: datetime, edition: dict) -> dict:
+    import thread_tick
     delivery = thread_tick.deliver(
-        "portfolio", "daily", subject, plain, moment,
-        raw_message=raw_message(thread_tick.MAIL_TO, subject, plain, html),
-        event_id=event_id,
-        daily_edition={"composition": data, "plans": data["plans"],
-                       "body": plain, "html": html,
-                       "previous_event_id": (packet["previous_editions"][-1]["event_id"]
-                                             if packet["previous_editions"] else None)})
+        "portfolio", "daily", edition["subject"], edition["plain"], moment,
+        raw_message=raw_message(thread_tick.MAIL_TO, edition["subject"], edition["plain"], edition["html"]),
+        event_id=edition["event_id"], daily_edition=edition["daily_edition"])
     if delivery.get("action") == "fail":
         return record_failure(moment, "delivery", delivery["reason"])
     with outbound.Ledger() as ledger:
-        ledger.thread("portfolio")["daily_standup"] = delivery
+        thread = ledger.thread("portfolio")
+        thread["daily_standup"] = delivery
+        thread.pop("daily_held", None)
     return delivery
+
+
+def send_held_or_partial(moment: datetime, day: date, event_id: str, start: datetime | None,
+                         failure: dict | None, carried: dict[str, str]) -> dict:
+    """At the deadline: the edition held for a temporary gap, else the partial one."""
+    with outbound.Ledger() as ledger:
+        held = ledger.thread("portfolio").get("daily_held")
+    if held and held.get("event_id") == event_id:
+        return deliver_edition(moment, held)
+    return send_partial(moment, day, event_id, start, failure, carried)
 
 
 GAP_CAUSES = {
@@ -1041,13 +1083,25 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
         "тема_начинается_с": f"Оперативка {day:%d.%m} — ",
         "чего_не_хватает": "сверки результатов за сутки: что из вчерашнего плана получилось и что сделано сверх него",
         "почему": cause,
-        "что_это_меняет": "итоги вчерашнего плана сегодня не подтверждены; план на сегодня остаётся вчерашним",
+        "что_это_меняет": ("итоги вчерашнего плана сегодня не подтверждены; план на сегодня остаётся вчерашним; "
+                           "следы суток (коммиты и изменившиеся задачи) ниже даны без сверки по отчётам задач"),
         "когда_продакт_вернётся": (f"итоги этих суток войдут в оперативку {next_day:%d.%m}: её сверка начнётся с "
                                    f"{start.astimezone(DAY_ZONE):%d.%m %H:%M} МСК" if start else
                                    f"итоги этих суток войдут в оперативку {next_day:%d.%m}"),
         "вчерашний_план": [{key: row.get(key) for key in ("product", "action", "result", "deadline")}
                             for row in carried],
     }
+    if start:
+        # What the shadow reads without the model: the day's traces, unreconciled.
+        try:
+            end = day_bounds(day)[0]
+            facts["следы_суток_без_сверки"] = {
+                "окно": f"{start.astimezone(DAY_ZONE):%d.%m %H:%M} – {end.astimezone(DAY_ZONE):%d.%m %H:%M} МСК",
+                "коммиты": repository_commits(start, end),
+                "изменившиеся_задачи": changed_tasks(start, end)}
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError,
+                subprocess.SubprocessError) as error:
+            print(f"[daily partial] следы суток не прочитаны: {error}", file=sys.stderr)
     try:
         news = job_news({"previous_editions": editions,
                          "regular_jobs": regular_jobs.collect(moment)})

@@ -1054,3 +1054,29 @@ def test_carried_task_returns_with_its_own_window(runtime):
     plain['candidates'][0].pop('window_start')
     with pytest.raises(ValueError, match='вне общего окна'):
         activity.validate(value, plain)
+
+
+def test_carried_task_is_settled_not_carried_again(runtime):
+    """A gap carries a task once; the next edition settles it, undated if it must."""
+    earlier = NOW - timedelta(hours=30)
+    task(runtime, 1, stamp=earlier + timedelta(hours=1))
+    inventory = activity.collect(NOW, 'UTC', carried={'1': earlier.isoformat()})
+    value = document(inventory, 'insufficient')
+    value['gap'] = 'Не подтверждена доставка письма по одной работе.'
+    with pytest.raises(ValueError, match='Перенесённая работа'):
+        activity.validate(value, inventory)
+
+
+def test_undated_result_is_reported_without_a_window_check(runtime):
+    task(runtime, 1)
+    inventory = activity.collect(NOW, 'UTC')
+    value = document(inventory)
+    result = value['activity_assessments'][0]['results'][0]
+    result.pop('at')
+    with pytest.raises(ValueError, match='подтверждённое время'):
+        activity.validate(copy.deepcopy(value), inventory)
+    result['undated'] = 'В отчёте нет времени отправки, и Gmail его не хранит.'
+    activity.validate(copy.deepcopy(value), inventory)
+    result['at'] = (NOW - timedelta(days=5)).isoformat()
+    with pytest.raises(ValueError, match='причину вместо at'):
+        activity.validate(value, inventory)
