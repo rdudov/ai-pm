@@ -17,10 +17,11 @@ import startup_context
 import task_news
 import thread_tick as tick
 
-# The public API must come from the engine version being tested/installed.
+# The public API must come from the engine version being tested/installed:
+# `task_engine` is the installation's entrypoint, and the runner and review
+# writers the fixtures use come from the same installed `task_agent` package.
 import task_engine
-import task_runner
-import review_admission
+from task_agent import review_admission, task_runner
 
 
 @pytest.fixture
