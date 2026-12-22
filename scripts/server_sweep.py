@@ -11,14 +11,18 @@ the product's own `process` tick, and on request from the command line:
   task clones (`task_engine cleanup-retry`), Git work that no remote holds in the
   working copies of this machine (`git_publication`, the same owner the finish
   check asks), the code report of the existing preservation check of the other
-  machines, failed units, idle tmux sessions, disk usage, and temporary entries
-  named after closed tasks;
+  machines, failed units, units left behind (a product unit on a machine the
+  product table does not install it on, one running away from its installed
+  path or branch, or from a deleted directory), idle tmux sessions, disk usage,
+  and temporary entries named after closed tasks;
 * backups -- the regular jobs the standup already reads (`regular_jobs`), the
   newest local Borg archive and a small restore of it, the newest packets and
-  restore receipt on the backup host, and whether every required root of the
-  backup policy is still on disk;
+  restore receipt on the backup host and how old that restore is, whether every
+  required root of the backup policy is still on disk, and which important
+  data has no copy off its machine or disk;
 * health -- the units of every product in the product table and the extra units
-  the installation names.
+  the installation names, and the trading robot's own daily letters: every
+  signal that did not become an order is listed with the robot's reason.
 
 What is unambiguously the product's own is removed here, each class under an
 owner decision that already exists: temporary entries of closed tasks, Python
@@ -37,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fnmatch
 import hashlib
 import json
 import os
@@ -110,6 +115,11 @@ def shell(host: dict, script: str, *args: str, timeout: int = REMOTE_TIMEOUT):
     return run(host, ["sh", "-c", script, "sh", *args], timeout=timeout)
 
 
+def local_name(hosts: dict) -> str:
+    """The machine the sweep runs on: the configured host reached without ssh."""
+    return next((name for name, host in hosts.items() if not host.get("ssh")), "local")
+
+
 def item(kind: str, host: str, what: str, **detail) -> dict:
     """One listed thing; `key` stays the same week after week while it lasts."""
     return {"kind": kind, "host": host, "what": what,
@@ -169,7 +179,7 @@ def paused_numbers() -> set[int]:
     return {int(number) for number in TASK_TOKEN.findall(text)}
 
 
-def finish_problems(tasks: dict[int, dict], since: datetime, deadline: float
+def finish_problems(tasks: dict[int, dict], since: datetime, deadline: float, here: str
                     ) -> tuple[list[dict], datetime | None]:
     """The finish check, again, for every task closed after `since`."""
     found = []
@@ -184,18 +194,18 @@ def finish_problems(tasks: dict[int, dict], since: datetime, deadline: float
         try:
             report = json.loads(result.stdout)
         except json.JSONDecodeError:
-            found.append(item("finish", "mini-tv", f"задача {number}: проверка завершения не ответила",
+            found.append(item("finish", here, f"задача {number}: проверка завершения не ответила",
                               key=str(number), detail=(result.stderr or "")[-300:]))
             continue
         for problem in report.get("problems", []):
-            found.append(item("finish", "mini-tv", f"задача {number}: {problem}",
+            found.append(item("finish", here, f"задача {number}: {problem}",
                               key=f"{number}:{hashlib.sha256(problem.encode()).hexdigest()[:12]}"))
         checked_up_to = closed
     return found, checked_up_to
 
 
 def environments(tasks: dict[int, dict], low: datetime, high: datetime,
-                 paused: set[int], act: bool) -> tuple[list[dict], list[dict]]:
+                 paused: set[int], act: bool, here: str) -> tuple[list[dict], list[dict]]:
     """Environments and caches inside tasks closed between `low` and `high`."""
     removed, kept = [], []
     for number, task in sorted(tasks.items()):
@@ -206,7 +216,7 @@ def environments(tasks: dict[int, dict], low: datetime, high: datetime,
             relative = candidate.relative_to(task["path"])
             entry = {"task": number, "path": str(candidate), "bytes": _bytes(candidate)}
             if number in paused:
-                kept.append(item("paused", "mini-tv",
+                kept.append(item("paused", here,
                                  f"{task['path']}: окружения не тронуты, задача {number} названа в паузах плана",
                                  key=str(task["path"])))
                 continue
@@ -216,7 +226,7 @@ def environments(tasks: dict[int, dict], low: datetime, high: datetime,
                 try:
                     shutil.rmtree(candidate)
                 except OSError as error:
-                    kept.append(item("environment", "mini-tv", f"{candidate}: не удалено ({error})",
+                    kept.append(item("environment", here, f"{candidate}: не удалено ({error})",
                                      key=str(candidate)))
                     continue
             removed.append(entry)
@@ -341,6 +351,18 @@ def machine(name: str, host: dict, sweep: dict) -> tuple[dict, list[dict]]:
     facts["failed_units"] = failed.stdout.split()
     for unit in facts["failed_units"]:
         listed.append(item("unit", name, f"юнит {unit} в состоянии failed", key=unit))
+    # A running service whose directory was removed under it is left behind:
+    # it runs code nobody can find any more.
+    gone = shell(host, r'''systemctl list-units --type=service --state=running --plain --no-legend | awk '{print $1}' |
+while read -r unit; do
+  pid=$(systemctl show -p MainPID --value "$unit")
+  [ "${pid:-0}" -gt 0 ] || continue
+  cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || sudo -n readlink "/proc/$pid/cwd" 2>/dev/null)
+  case "$cwd" in *" (deleted)") printf '%s\t%s\n' "$unit" "$cwd";; esac
+done''')
+    for line in gone.stdout.splitlines():
+        unit, _, cwd = line.partition("\t")
+        listed.append(item("orphan", name, f"юнит {unit} работает из удалённого каталога {cwd}", key=unit))
     if host.get("tmux"):
         sessions = shell(host, "tmux ls -F '#{session_name}\t#{session_activity}' 2>/dev/null")
         idle = timedelta(hours=int(sweep.get("tmux_idle_hours", 48)))
@@ -357,7 +379,69 @@ def machine(name: str, host: dict, sweep: dict) -> tuple[dict, list[dict]]:
     return facts, listed
 
 
-def worktree_records(repositories: list[Path], paused: set[int], act: bool
+def orphan_units(table: dict, hosts: dict) -> tuple[list[dict], list[dict]]:
+    """Product units away from where the product table installs them.
+
+    For each product with services: on its own machine the unit must run from
+    the installed path, and a checkout on a branch must be on the released one
+    (the first word of `branch`; a detached release checkout is recorded, not
+    judged). On every other machine the same unit must not exist at all: a unit
+    left there is listed with its state -- running is a second copy of the
+    product, stopped is a leftover that can be started by mistake.
+    """
+    products = [product for product in table.get("products", []) if product.get("services")]
+    units = sorted({unit for product in products for unit in product["services"]})
+    script = r'''for u in "$@"; do
+  systemctl show -p Id -p LoadState -p ActiveState -p UnitFileState -p WorkingDirectory -p MainPID "$u"
+  pid=$(systemctl show -p MainPID --value "$u")
+  [ "${pid:-0}" -gt 0 ] && printf 'Cwd=%s\n' "$(readlink "/proc/$pid/cwd" 2>/dev/null || sudo -n readlink "/proc/$pid/cwd" 2>/dev/null)"
+  echo
+done'''
+    facts, listed = [], []
+    for name, host in hosts.items():
+        if host.get("read_only"):
+            continue
+        result = shell(host, script, *units) if units else subprocess.CompletedProcess([], 0, "", "")
+        if result.returncode == 255:
+            continue  # `machine` already lists an unreachable machine
+        shown = {}
+        for block in result.stdout.strip().split("\n\n"):
+            fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            if fields.get("Id"):
+                shown[fields["Id"]] = fields
+        for product in products:
+            for unit in product["services"]:
+                fields = shown.get(unit) or {}
+                if fields.get("LoadState") != "loaded":
+                    continue
+                state = f"{fields.get('ActiveState')}/{fields.get('UnitFileState')}"
+                if product.get("host") != name:
+                    verb = "работает" if fields.get("ActiveState") == "active" else f"остался ({state})"
+                    listed.append(item("orphan", name, f"{product['name']}: юнит {unit} {verb} на {name}, "
+                                       f"а продукт установлен на {product.get('host')}", key=unit, state=state))
+                    continue
+                path = product.get("path") or ""
+                where = fields.get("Cwd") or fields.get("WorkingDirectory") or ""
+                entry = {"host": name, "product": product["name"], "unit": unit, "runs_from": where}
+                if path and not (where == path or where.startswith(path.rstrip("/") + "/")):
+                    listed.append(item("orphan", name, f"{product['name']}: юнит {unit} работает из {where}, "
+                                       f"а продукт установлен в {path}", key=unit))
+                facts.append(entry)
+        for product in table.get("products", []):
+            if product.get("host") != name or not product.get("path"):
+                continue
+            head = shell(host, 'git -C "$1" -c safe.directory="$1" symbolic-ref --short -q HEAD '
+                               '|| echo "detached $(git -C "$1" -c safe.directory="$1" rev-parse --short HEAD)"',
+                         product["path"]).stdout.strip()
+            released = (product.get("branch") or "").split()[0] if product.get("branch") else ""
+            facts.append({"host": name, "product": product["name"], "checkout": head, "released": released})
+            if head and released and not head.startswith("detached") and head != released:
+                listed.append(item("orphan", name, f"{product['name']}: {product['path']} на ветке {head}, "
+                                   f"а выпускается {released}", key=f"{product['path']}:branch"))
+    return facts, listed
+
+
+def worktree_records(repositories: list[Path], paused: set[int], act: bool, here: str
                      ) -> tuple[list[dict], list[dict]]:
     """`git worktree prune` where Git itself reports a record as prunable."""
     pruned, listed = [], []
@@ -369,7 +453,7 @@ def worktree_records(repositories: list[Path], paused: set[int], act: bool
         held = [path for path in stale if {int(n) for n in TASK_TOKEN.findall(path)} & paused]
         if held:
             # `prune` takes every record of the repository or none.
-            listed.append(item("paused", "mini-tv", f"{repository}: записи рабочих деревьев "
+            listed.append(item("paused", here, f"{repository}: записи рабочих деревьев "
                                f"{', '.join(held)} не убраны — задача названа в паузах плана",
                                key=str(repository)))
             continue
@@ -406,7 +490,7 @@ def readable_by_git():
                 os.environ[key] = value
 
 
-def unpublished(repositories: list[Path]) -> list[dict]:
+def unpublished(repositories: list[Path], here: str) -> list[dict]:
     """Git work no remote holds, judged by the owner the finish check asks."""
     from task_agent import git_publication  # the task system's environment
     listed = []
@@ -416,7 +500,7 @@ def unpublished(repositories: list[Path]) -> list[dict]:
             # same answer the finish check gives that task, with no deferral.
             meta = {"access_grant": {"grants_write": True, "granted_directories": [str(repository)]}}
             for problem in git_publication.publication_problems(Path(notebook), meta):
-                listed.append(item("git", "mini-tv", problem, key=f"{repository}:"
+                listed.append(item("git", here, problem, key=f"{repository}:"
                                    + hashlib.sha256(problem.encode()).hexdigest()[:12]))
     return listed
 
@@ -475,6 +559,9 @@ def backups(sweep: dict, hosts: dict, act: bool, jobs: list[dict]) -> tuple[dict
                 listed.append(item("backup", name, f"обязательного корня ночной копии нет на диске: {root}",
                                    key=root))
         facts.setdefault("policy_checked", []).append(name)
+    if conf.get("important") or (borg or {}).get("script"):
+        facts["copies"], copies_listed = outside_copies(conf, hosts)
+        listed += copies_listed
     return facts, listed
 
 
@@ -544,7 +631,122 @@ receipt=$(ls -t RECEIPTS 2>/dev/null | head -1)
                                    key=parts[1]))
         elif parts[0] == "receipt" and len(parts) >= 4:
             facts["last_restore"] = {"receipt": parts[1], "at": parts[2], "all_match": parts[3] == "True"}
+    # A copy nobody has restored for weeks is a copy nobody knows works.
+    days = int(conf.get("restore_max_days", 14))
+    restored = None
+    with contextlib.suppress(TypeError, ValueError):
+        restored = datetime.fromisoformat((facts["last_restore"] or {})["at"].replace("Z", "+00:00"))
+        restored = restored if restored.tzinfo else restored.replace(tzinfo=timezone.utc)
+    if restored is None or datetime.now(timezone.utc) - restored > timedelta(days=days):
+        when = f"{restored:%d.%m.%Y}" if restored else "не найдено"
+        listed.append(item("backup", conf["host"], f"последнее проверочное восстановление на {conf['host']} — "
+                           f"{when}: старше {days} суток", key="restore-age"))
     return facts, listed
+
+
+def outside_copies(conf: dict, hosts: dict) -> tuple[dict, list[dict]]:
+    """Which important data has no copy, or a copy only on its own disk.
+
+    Important data is what the installation names per machine in
+    `backup.important` (globs: copies of other machines' data kept in task
+    notebooks, archives moved off a server, the product's own state). Sources
+    are not in it: GitHub keeps them and `git-preservation` checks that. A path
+    leaves its machine when a root of that machine's backup policy covers it; it
+    is copied only on its own disk when the local Borg copy takes it (the
+    `borg create` paths of `backup.borg.script`, less its excludes) and the
+    repository sits on the same filesystem. The Borg copy itself is listed once
+    when it shares a disk with what it copies.
+    """
+    important = conf.get("important") or {}
+    borg = conf.get("borg") or {}
+    facts: dict = {"paths": []}
+    listed: list[dict] = []
+    local_copy = None
+    if borg.get("script"):
+        text = run(hosts[borg["host"]], ["sudo", "-n", "cat", borg["script"]])
+        sources, excludes = _borg_sources(text.stdout)
+        if not sources:
+            listed.append(item("copies", borg["host"], f"состав ночной копии не прочитан из {borg['script']}",
+                               key="borg-script", detail=text.stderr[-200:]))
+        # The repository belongs to root; its device needs sudo to be seen.
+        devices = shell(hosts[borg["host"]], 'for p in "$@"; do printf "%s\\t%s\\n" "$p" '
+                        '"$(stat -c %d "$p" 2>/dev/null || sudo -n stat -c %d "$p" 2>/dev/null)"; done',
+                        borg["repo"], *sources).stdout.splitlines()
+        device = dict(line.split("\t", 1) for line in devices if "\t" in line)
+        repo_device = device.get(borg["repo"])
+        same = [path for path in sources if repo_device and device.get(path) == repo_device]
+        local_copy = {"host": borg["host"], "sources": sources, "excludes": excludes,
+                      "device": repo_device, "same_disk_sources": same}
+        facts["borg"] = local_copy
+        if not repo_device:
+            listed.append(item("copies", borg["host"], f"диск хранилища ночной копии {borg['repo']} не прочитан",
+                               key="borg-device"))
+        if same:
+            what = (f"все её источники ({len(same)})" if same == sources else ", ".join(same))
+            listed.append(item("copies", borg["host"], f"ночная копия {borg['host']} ({borg['repo']}) лежит на том же "
+                               f"диске, что и {what}: при отказе диска пропадут и данные, и копия",
+                               key="same-disk"))
+    roots: dict[str, list[str]] = {}
+    for name in conf.get("policy_hosts", []):
+        read = shell(hosts[name], 'python3 -c "import json,sys; c=json.load(open(sys.argv[1]))[\'hosts\'][sys.argv[2]]; '
+                     '[print(r) for r in c[\'roots\']+c.get(\'task_roots\',[])]" "$1" "$2"', conf["policy"], name)
+        roots[name] = [line for line in read.stdout.splitlines() if line]
+    for name, patterns in important.items():
+        host = hosts.get(name)
+        if host is None:
+            continue
+        found = shell(host, 'for g in "$@"; do for p in $g; do [ -e "$p" ] && printf "%s\\t%s\\t%s\\n" "$p" '
+                      '"$(stat -c %d "$p")" "$(du -sb "$p" 2>/dev/null | cut -f1)"; done; done', *patterns)
+        for line in found.stdout.splitlines():
+            path, device_id, size = (line.split("\t") + ["", ""])[:3]
+            size_bytes = int(size) if size.isdigit() else None
+            entry = {"host": name, "path": path, "bytes": size_bytes}
+            # SQLite's side files travel inside the snapshot of their database.
+            judged = re.sub(r"-(wal|shm|journal)$", "", path)
+            if any(_under(judged, root) for root in roots.get(name, [])):
+                entry["copy"] = "off_machine"
+            elif (local_copy and local_copy["host"] == name
+                  and any(_under(judged, root) for root in local_copy["sources"])
+                  and not _excluded(judged, local_copy["excludes"])):
+                entry["copy"] = "same_disk" if device_id == local_copy["device"] else "local_other_disk"
+            else:
+                entry["copy"] = "none"
+            facts["paths"].append(entry)
+            if entry["copy"] == "none":
+                listed.append(item("copies", name, f"{path}: вне ночных копий", key=path, bytes=size_bytes))
+            elif entry["copy"] == "same_disk":
+                listed.append(item("copies", name, f"{path}: только на {name}, копия на том же диске",
+                                   key=path, bytes=size_bytes))
+    return facts, listed
+
+
+def _borg_sources(script: str) -> tuple[list[str], list[str]]:
+    """The paths and exclude patterns of the `borg create` call of a backup script."""
+    words: list[str] = []
+    with contextlib.suppress(ValueError):
+        words = shlex.split(script.replace("\\\n", " "), comments=True)
+    if "create" not in words:
+        return [], []
+    words = words[words.index("create") + 1:]
+    excludes = [words[index + 1] for index, word in enumerate(words[:-1]) if word == "--exclude"]
+    start = next((index for index, word in enumerate(words) if word.startswith("::")), None)
+    if start is None:
+        return [], excludes
+    sources = []
+    for word in words[start + 1:]:
+        if word in ("||", "&&", ";", "|") or word.startswith("-"):
+            break
+        sources.append(word)
+    return sources, excludes
+
+
+def _under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _excluded(path: str, patterns: list[str]) -> bool:
+    shapes = [pattern.removeprefix("sh:").replace("**", "*") for pattern in patterns]
+    return any(fnmatch.fnmatchcase(path, shape) for shape in shapes)
 
 
 def health(sweep: dict, hosts: dict, table: dict, jobs: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -581,7 +783,104 @@ def health(sweep: dict, hosts: dict, table: dict, jobs: list[dict]) -> tuple[lis
             if job["state"] != "ok":
                 listed.append(item("health", "—", f"{job['title']}: последняя успешная работа "
                                    f"{job.get('last_success') or 'не найдена'}", key=job["id"]))
-    return facts, listed
+    robot_conf = sweep.get("robot_letters")
+    if robot_conf and robot_conf.get("host") in hosts:
+        robot, robot_listed = robot_letters(robot_conf, hosts[robot_conf["host"]], datetime.now(timezone.utc))
+        listed += robot_listed
+        return {"units": facts, "robot": robot}, listed
+    return {"units": facts}, listed
+
+
+ROBOT_SECTIONS = ("КОРОТКО", "ПОЧЕМУ НЕ ИСПОЛНИЛОСЬ", "РЕШЕНИЯ РОБОТА")
+# The robot's own words for a decision that did not reach the broker
+# (the robot's reporting service, letter_view._bet_rows).
+NOT_SENT = ("заявка не отправлена", "Решение не исполнено")
+
+
+def robot_letters(conf: dict, host: dict, now: datetime) -> tuple[dict, list[dict]]:
+    """Signals against orders, as the trading robot's own daily letters tell them.
+
+    A robot whose units are active can still let a signal pass without an order,
+    and the owner counts that as a failure. The daily letter of the robot already
+    matches every bet's entry signals with its orders ("Дала сигнал на вход;
+    заявка не отправлена") and names the delays and refusals behind them; the
+    sweep reads the saved letters of the last `days` days instead of reading the
+    trading journal a second time. The robot is healthy for the sweep only when
+    every letter is there, the loop was not halted, and every signal became an
+    order or the robot named why it did not.
+    """
+    days = int(conf.get("days", 7))
+    # Only the sections that matter travel: a heading is an upper-case line.
+    reader = ("import glob, sys\n"
+              "want = set(sys.argv[3:])\n"
+              "for path in sorted(glob.glob(sys.argv[1]))[-int(sys.argv[2]):]:\n"
+              "    print('@@ ' + path)\n"
+              "    on = False\n"
+              "    for line in open(path, encoding='utf-8', errors='replace'):\n"
+              "        line = line.rstrip('\\n')\n"
+              "        if line and line == line.upper() and not line.startswith(' ') and any(c.isalpha() for c in line):\n"
+              "            on = line in want\n"
+              "        if on:\n"
+              "            print(line)\n")
+    result = run(host, ["python3", "-c", reader, conf["glob"], str(days), *ROBOT_SECTIONS])
+    if result.returncode == 255:
+        return {"reachable": False}, [item("unreachable", conf["host"], "машина не ответила",
+                                           detail=result.stderr[-200:])]
+    letters: dict[str, list[str]] = {}
+    current = None
+    for line in result.stdout.splitlines():
+        if line.startswith("@@ "):
+            match = re.search(r"(\d{4}-\d{2}-\d{2})", Path(line[3:]).name)
+            current = match.group(1) if match else None
+            if current:
+                letters[current] = []
+        elif current:
+            letters[current].append(line)
+    listed: list[dict] = []
+    summary = []
+    newest = max(letters) if letters else None
+    # The letter about day D is written early on D+1.
+    expected = (now.astimezone(daily_standup.LOCAL_ZONE).date() - timedelta(days=1)).isoformat()
+    if newest is None or newest < (now.astimezone(daily_standup.LOCAL_ZONE).date() - timedelta(days=2)).isoformat():
+        listed.append(item("robot", conf["host"], f"дневного письма робота за {expected} нет "
+                           f"(последнее — {newest or 'не найдено'})", key="letter-missing"))
+    healthy = not listed
+    for day, lines in sorted(letters.items()):
+        section = None
+        signals = None
+        missed = []
+        unfilled = []
+        for index, line in enumerate(lines):
+            if line.strip() in ROBOT_SECTIONS:
+                section = line.strip()
+                continue
+            text = line.strip()
+            if section == "КОРОТКО" and text.startswith("Работа контура:") and "остановлен" in text:
+                listed.append(item("robot", conf["host"], f"{day}: {text}", key=f"{day}:halt"))
+                healthy = False
+            elif section == "ПОЧЕМУ НЕ ИСПОЛНИЛОСЬ" and text and not text.startswith("Неожиданно неисполненных заявок нет"):
+                unfilled.append(text)
+            elif section == "РЕШЕНИЯ РОБОТА":
+                count = re.search(r"сигналов на вход: (\d+)", text)
+                if count:
+                    signals = int(count.group(1))
+                if line.startswith("  ") and not line.startswith("    ") and any(word in text for word in NOT_SENT):
+                    following = lines[index + 1].strip() if index + 1 < len(lines) else ""
+                    reason = following.removeprefix("задержки и отказы:").strip() \
+                        if following.startswith("задержки и отказы:") else ""
+                    missed.append({"bet": text, "reason": reason})
+        for entry in missed:
+            bet = entry["bet"].split(" · ")[0:2]
+            listed.append(item("robot", conf["host"], f"{day}: сигнал без заявки — {entry['bet']}; причина робота: "
+                               f"{entry['reason'] or 'не названа'}", key=f"{day}:{' · '.join(bet)}",
+                               explained=bool(entry["reason"])))
+            healthy = healthy and bool(entry["reason"])
+        for text in unfilled:
+            listed.append(item("robot", conf["host"], f"{day}: неисполненная заявка — {text}",
+                               key=f"{day}:unfilled:{hashlib.sha256(text.encode()).hexdigest()[:12]}"))
+        summary.append({"day": day, "entry_signals": signals, "signals_without_order": len(missed),
+                        "unexpected_unfilled": len(unfilled)})
+    return {"letters": summary, "healthy": healthy, "newest_letter": newest}, listed
 
 
 # --------------------------------------------------------------------------
@@ -591,6 +890,7 @@ def sweep(moment: datetime, previous: dict | None, act: bool,
           parts: tuple[str, ...] = ("order", "backups", "health")) -> dict:
     conf = config()
     hosts = conf["hosts"]
+    here = local_name(hosts)
     previous = previous or {}
     table = products_table()
     listed: list[dict] = []
@@ -603,14 +903,14 @@ def sweep(moment: datetime, previous: dict | None, act: bool,
         since = (datetime.fromisoformat(previous["tasks_checked_up_to"])
                  if previous.get("tasks_checked_up_to") else moment - timedelta(days=FIRST_TASK_WINDOW_DAYS))
         problems, checked_up_to = finish_problems(
-            tasks, since, datetime.now().timestamp() + TASK_CHECK_BUDGET_SECONDS)
+            tasks, since, datetime.now().timestamp() + TASK_CHECK_BUDGET_SECONDS, here)
         listed += problems
         facts["tasks_checked_since"] = since.isoformat()
         facts["tasks_checked_up_to"] = (checked_up_to or since).isoformat()
         env_high = moment - timedelta(days=ENV_RETENTION_DAYS)
         env_low = (datetime.fromisoformat(previous["environments_up_to"]) if previous.get("environments_up_to")
                    else env_high - timedelta(days=FIRST_ENV_WINDOW_DAYS))
-        cleaned["environments"], kept = environments(tasks, env_low, env_high, paused, act)
+        cleaned["environments"], kept = environments(tasks, env_low, env_high, paused, act, here)
         listed += kept
         facts["environments_up_to"] = env_high.isoformat()
         if act and tasks:
@@ -620,9 +920,9 @@ def sweep(moment: datetime, previous: dict | None, act: bool,
                 cleaned["task_clones"] = [entry for entry in json.loads(retry.stdout).get("results", [])
                                           if entry.get("outcome") == "removed"]
         repositories = local_repositories(conf.get("repositories", []))
-        cleaned["worktree_records"], held = worktree_records(repositories, paused, act)
+        cleaned["worktree_records"], held = worktree_records(repositories, paused, act, here)
         listed += held
-        listed += unpublished(repositories)
+        listed += unpublished(repositories, here)
         report, preservation = preservation_report(conf, hosts)
         facts["preservation"] = report
         listed += preservation
@@ -640,6 +940,8 @@ def sweep(moment: datetime, previous: dict | None, act: bool,
                 removed, temp_listed = temporaries(name, host, tasks, paused, act)
                 cleaned["temporary"] += removed
                 listed += temp_listed
+        facts["product_units"], orphans = orphan_units(table, hosts)
+        listed += orphans
     if "backups" in parts:
         facts["backups"], backup_listed = backups(conf, hosts, act, jobs)
         listed += backup_listed
@@ -686,10 +988,13 @@ def save(result: dict) -> Path:
     return path
 
 
-ABOUT = ("итог недельного обхода серверов (mini-tv, 88, 83, 155): что продакт убрал сам и что "
+ABOUT = ("итог недельного обхода серверов ({hosts}): что продакт убрал сам и что "
          "осталось. Вопросом владельцу пиши только то, что по разделу «Как принимать решения» "
          "решает он; ремонт и остальное своё назови как работу продакта. Дату последнего "
-         "проверочного восстановления и свежесть копий назови всегда")
+         "проверочного восстановления, свежесть копий, данные без копии вне своего диска и "
+         "сигналы робота без заявки назови всегда")
+FAILED_ABOUT = ("недельный обход серверов ({hosts}) за неделю {week} не прошёл: назови причину "
+                "из фактов и что продакт делает дальше; отчёта этой недели нет, прежний не пересказывай")
 
 
 def _grouped(entries: list[dict], examples: int = 5) -> list[dict]:
@@ -701,9 +1006,13 @@ def _grouped(entries: list[dict], examples: int = 5) -> list[dict]:
             for (kind, host), whats in sorted(groups.items())]
 
 
-def letter_facts(result: dict, path: Path) -> dict:
+def letter_facts(result: dict, path: Path, conf: dict) -> dict:
     new = [entry for entry in result["listed"] if entry["key"] in set(result["new_keys"])]
     backups_facts = result["facts"].get("backups", {})
+    local = ((conf.get("backup") or {}).get("borg") or {}).get("host", "")
+    store = ((conf.get("backup") or {}).get("store") or {}).get("host", "")
+    copies = backups_facts.get("copies") or {}
+    robot = (result["facts"].get("health") or {}).get("robot")
     return {
         "убрано": {kind: {"сколько": len(entries),
                           "байт": sum(entry.get("bytes") or 0 for entry in entries),
@@ -711,40 +1020,79 @@ def letter_facts(result: dict, path: Path) -> dict:
                    for kind, entries in result["cleaned"].items()},
         "новое в списке": _grouped(new),
         "всего в списке": len(result["listed"]),
-        "копии": {"последний архив mini-tv": (backups_facts.get("borg") or {}).get("newest_archive"),
-                  "проверочное восстановление mini-tv": (backups_facts.get("borg") or {}).get("restore"),
-                  "последнее проверочное восстановление на 155": (backups_facts.get("store") or {}).get("last_restore"),
-                  "свежие пакеты на 155": (backups_facts.get("store") or {}).get("newest"),
-                  "работы": backups_facts.get("jobs")},
+        "копии": {f"последний архив {local}": (backups_facts.get("borg") or {}).get("newest_archive"),
+                  f"проверочное восстановление {local}": (backups_facts.get("borg") or {}).get("restore"),
+                  f"последнее проверочное восстановление на {store}": (backups_facts.get("store") or {}).get("last_restore"),
+                  f"свежие пакеты на {store}": (backups_facts.get("store") or {}).get("newest"),
+                  "работы": backups_facts.get("jobs"),
+                  "важное без копии вне своего диска": [
+                      entry for entry in copies.get("paths", []) if entry.get("copy") in ("none", "same_disk")],
+                  "копия на том же диске, что и данные": (copies.get("borg") or {}).get("same_disk_sources")},
+        "робот: сигналы и заявки": robot,
         "отчёт обхода": str(path),
     }
 
 
+# What a failed attempt keeps of the last good sweep: where the next one
+# starts and what the owner was already told -- not its counts or its report.
+CARRIED = ("tasks_checked_up_to", "environments_up_to", "reported_keys", "woke_week", "failure_letter_week")
+
+
 def maybe_run(moment: datetime, previous: dict | None,
               letter: Callable[[str, dict, str], dict]) -> dict:
-    """Run the weekly sweep when it is due; otherwise hand back the previous record."""
+    """Run the weekly sweep when it is due; otherwise hand back the previous record.
+
+    The record's `event` is what wakes the product, at most once a week: the new
+    items of this week's sweep, or the failure of this week's sweep with its
+    reason. A failed sweep is retried hourly in silence; the owner hears of it
+    once, in a letter the model writes from the failure itself.
+    """
     try:
         conf = config()
     except ValueError as error:
-        return {**(previous or {}), "action": "skip", "reason": str(error)}
+        return {**(previous or {}), "action": "skip", "reason": str(error), "event": None}
     if not due(moment, previous, conf):
         return previous or {}
+    previous = previous or {}
+    week = _week(moment)
+    hosts = ", ".join(conf["hosts"])
+    carried = {key: previous[key] for key in CARRIED if previous.get(key) is not None}
     try:
         result = sweep(moment, previous, act=True)
     except Exception as error:  # the tick must go on; the next hour asks again
-        print(f"[server_sweep] {type(error).__name__}: {error}", file=sys.stderr)
-        return {**(previous or {}), "at": moment.isoformat(), "week": _week(moment),
-                "action": "fail", "reason": f"{type(error).__name__}: {error}"[:500]}
+        reason = f"{type(error).__name__}: {error}"[:500]
+        print(f"[server_sweep] {reason}", file=sys.stderr)
+        record = {**carried, "at": moment.isoformat(), "week": week, "action": "fail",
+                  "stage": "sweep", "reason": reason, "event": None}
+        if previous.get("woke_week") != week:
+            record["event"] = (f"Недельный обход за {week} не прошёл: {reason}. Отчёта этой недели нет; "
+                               f"обход повторится через {RETRY_MINUTES} минут")
+            record["woke_week"] = week
+        if previous.get("failure_letter_week") != week:
+            delivery = letter(FAILED_ABOUT.format(hosts=hosts, week=week),
+                              {"неделя": week, "причина": reason, "машины": list(conf["hosts"]),
+                               "повтор": f"каждые {RETRY_MINUTES} минут, пока обход не пройдёт"},
+                              f"server-sweep-failed:{week}")
+            record["letter"] = {key: delivery.get(key) for key in ("event_id", "message_id", "action", "delivered")}
+            if delivery.get("delivered") or delivery.get("action") == "drop":
+                record["failure_letter_week"] = week
+        return record
     path = save(result)
-    record = {"at": result["at"], "week": result["week"], "report": str(path),
+    record = {**carried, "at": result["at"], "week": result["week"], "report": str(path),
               "tasks_checked_up_to": result["facts"].get("tasks_checked_up_to"),
               "environments_up_to": result["facts"].get("environments_up_to"),
               "listed": len(result["listed"]), "new": len(result["new_keys"]),
               "cleaned": {key: len(value) for key, value in result["cleaned"].items()},
-              "reported_keys": result["reported_keys"]}
+              "reported_keys": result["reported_keys"], "event": None}
+    if result["new_keys"] and previous.get("woke_week") != week:
+        # What the sweep could not remove itself is the product owner's work:
+        # repairs first, then the owner's questions (AGENTS.md).
+        record["event"] = (f"Недельный обход: новых пунктов {len(result['new_keys'])}, "
+                           f"всего в списке {len(result['listed'])} — {path}")
+        record["woke_week"] = week
     if not result["cleaned"] and not result["new_keys"]:
         return {**record, "action": "quiet", "reason": "нечего убирать и нового в списке нет"}
-    delivery = letter(ABOUT, letter_facts(result, path), f"server-sweep:{result['week']}")
+    delivery = letter(ABOUT.format(hosts=hosts), letter_facts(result, path, conf), f"server-sweep:{result['week']}")
     sent = bool(delivery.get("delivered")) or delivery.get("action") == "drop"
     return {**record, "action": "sent" if sent else "fail",
             "reason": delivery.get("reason"),

@@ -1472,11 +1472,10 @@ def main() -> int:
             and current["daily_failure"] != previous.get("daily_failure")):
         events.append("Оперативка не собрана или не доставлена: " + daily_failure)
     if (args.thread == "process" and sweep_result and sweep_result.get("at") == now
-            and sweep_result.get("new")):
-        # What the sweep could not remove itself is the product owner's work:
-        # repairs first, then the owner's questions (AGENTS.md).
-        events.append(f"Недельный обход: новых пунктов {sweep_result['new']}, "
-                      f"всего в списке {sweep_result['listed']} — {sweep_result['report']}")
+            and sweep_result.get("event")):
+        # The sweep decides what wakes the product and how often: its new
+        # items, or its own failure, at most once a week.
+        events.append(sweep_result["event"])
 
     # Before the idle test and before the wake-up decision: a goal is the memory
     # this process does not have, and «что стоит по цели» is a reason to wake up

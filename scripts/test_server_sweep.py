@@ -143,7 +143,7 @@ def test_environments_follow_the_fourteen_day_rule(tmp_path):
     tasks = {1: task(1, high - timedelta(days=2)),      # due
              2: task(2, high + timedelta(days=1)),      # closed less than 14 days ago
              3: task(3, high - timedelta(days=3))}      # due, but paused in the plan
-    removed, listed = sweep.environments(tasks, high - timedelta(days=7), high, {3}, act=True)
+    removed, listed = sweep.environments(tasks, high - timedelta(days=7), high, {3}, act=True, here="dev")
 
     assert sorted(Path(entry["path"]).relative_to(tmp_path).as_posix() for entry in removed) == [
         "1-t/app/.venv", "1-t/web/node_modules"]
@@ -241,6 +241,206 @@ def test_a_broken_sweep_does_not_break_the_tick(monkeypatch, quiet_machine):
     monkeypatch.setattr(sweep, "sweep", broken)
     record = sweep.maybe_run(MONDAY_NOON, {"tasks_checked_up_to": "x"}, letter)
     assert record["action"] == "fail" and record["tasks_checked_up_to"] == "x"
+
+
+def test_a_broken_sweep_wakes_once_with_its_reason_and_tells_the_owner_once(monkeypatch, quiet_machine):
+    letters, letter = quiet_machine
+    unit = sweep.item("unit", "83", "юнит x в состоянии failed", key="x")
+    monkeypatch.setattr(sweep, "sweep", fake_sweep([unit]))
+    last_week = sweep.maybe_run(MONDAY_NOON - timedelta(days=7), None, letter)
+    assert last_week["event"].startswith("Недельный обход: новых пунктов 1")
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("tasks_index query failed")
+    monkeypatch.setattr(sweep, "sweep", broken)
+    failed = sweep.maybe_run(MONDAY_NOON, last_week, letter)
+    # The event names the failure and its reason, and nothing of last week.
+    assert failed["event"].startswith(f"Недельный обход за {sweep._week(MONDAY_NOON)} не прошёл")
+    assert "tasks_index query failed" in failed["event"]
+    assert last_week["report"] not in failed["event"]
+    assert not {"new", "listed", "report", "cleaned"} & set(failed)
+    assert failed["reported_keys"] == last_week["reported_keys"]
+    # The owner hears of it in a letter the model writes from the failure.
+    assert letters[-1][2] == f"server-sweep-failed:{sweep._week(MONDAY_NOON)}"
+    assert letters[-1][1]["причина"] == "RuntimeError: tasks_index query failed"
+    told = len(letters)
+    # The hourly retry fails again: no second wake-up, no second letter.
+    again = sweep.maybe_run(MONDAY_NOON + timedelta(hours=1), failed, letter)
+    assert again["action"] == "fail" and again["event"] is None and len(letters) == told
+    # It passes later that week: the items are not new, so nothing wakes again.
+    monkeypatch.setattr(sweep, "sweep", fake_sweep([unit]))
+    passed = sweep.maybe_run(MONDAY_NOON + timedelta(hours=2), again, letter)
+    assert passed["action"] == "quiet" and passed["event"] is None
+
+
+def test_an_undelivered_letter_does_not_wake_every_hour(monkeypatch, quiet_machine):
+    unit = sweep.item("unit", "83", "юнит x в состоянии failed", key="x")
+    monkeypatch.setattr(sweep, "sweep", fake_sweep([unit]))
+    undelivered = lambda *a: {"delivered": None, "action": "fail", "reason": "модель не ответила"}
+    first = sweep.maybe_run(MONDAY_NOON, None, undelivered)
+    assert first["event"] and first["action"] == "fail"
+    retry = sweep.maybe_run(MONDAY_NOON + timedelta(hours=1), first, undelivered)
+    assert retry["event"] is None and retry["new"] == 1
+
+
+# --- the machine's own name --------------------------------------------------------
+
+def test_the_local_machine_is_named_by_the_configuration():
+    assert sweep.local_name({"88": {"ssh": ["88"]}, "dev-box": {"tmux": True}}) == "dev-box"
+
+
+# --- important data outside the copies ---------------------------------------------
+
+BORG_SCRIPT = """#!/bin/bash
+set -euo pipefail
+export BORG_REPO=/srv/backup/borg
+borg create --stats --one-file-system --compression zstd,3 \\
+  --exclude "sh:**/.venv" --exclude "sh:/opt/projects/work/tasks/**/test-env*" \\
+  "::minitv-{now:%Y%m%d_%H%M%S}" /srv/archive /opt/projects /etc || rc=$?
+borg prune --keep-daily 14
+"""
+
+
+def test_borg_sources_and_excludes_come_from_the_backup_script():
+    sources, excludes = sweep._borg_sources(BORG_SCRIPT)
+    assert sources == ["/srv/archive", "/opt/projects", "/etc"]
+    assert excludes == ["sh:**/.venv", "sh:/opt/projects/work/tasks/**/test-env*"]
+
+
+def fake_remote(answers):
+    """A stand-in transport: the first answer whose marker is in the command."""
+    def run(host, argv, timeout=60):
+        command = " ".join(argv)
+        for marker, stdout in answers:
+            if marker in command:
+                return type("R", (), {"stdout": stdout, "returncode": 0, "stderr": ""})()
+        return type("R", (), {"stdout": "", "returncode": 1, "stderr": "no answer"})()
+    return run
+
+
+def test_important_data_is_judged_against_both_copies(monkeypatch):
+    preserved = "/opt/projects/work/tasks/1738-x/product-owner/preserved-remote-backups"
+    monkeypatch.setattr(sweep, "run", fake_remote([
+        ("cat /usr/local/sbin/minitv-borg", BORG_SCRIPT),
+        ("stat -c %d \"$p\" 2>/dev/null", "/srv/backup/borg\t66306\n/srv/archive\t66306\n"
+                                            "/opt/projects\t66306\n/etc\t66306\n"),
+        ("c['roots']", "/opt/projects/bots/alpha/bot_data\n"),
+        ("preserved-remote-*", f"{preserved}\t66306\t4100000000\n/srv/archive/83\t66306\t11000000000\n"),
+        ("*/bot_data", "/opt/projects/bots/alpha/bot_data\t2049\t58000000\n/root/notes\t2049\t10\n"),
+    ]))
+    conf = {"borg": {"host": "mini-tv", "repo": "/srv/backup/borg", "script": "/usr/local/sbin/minitv-borg"},
+            "policy": "/p.json", "policy_hosts": ["88"],
+            "important": {"mini-tv": ["/opt/projects/work/tasks/*/product-owner/preserved-remote-*",
+                                      "/srv/archive/*"],
+                          "88": ["/opt/projects/bots/*/bot_data", "/root/notes"]}}
+    facts, listed = sweep.outside_copies(conf, {"mini-tv": {}, "88": {"ssh": ["88"]}})
+    copies = {entry["path"]: entry["copy"] for entry in facts["paths"]}
+    assert copies[preserved] == "same_disk" and copies["/srv/archive/83"] == "same_disk"
+    assert copies["/opt/projects/bots/alpha/bot_data"] == "off_machine"
+    assert copies["/root/notes"] == "none"
+    whats = [entry["what"] for entry in listed]
+    assert any(what.startswith("ночная копия mini-tv (/srv/backup/borg) лежит на том же диске") for what in whats)
+    assert f"{preserved}: только на mini-tv, копия на том же диске" in whats
+    assert "/root/notes: вне ночных копий" in whats
+    assert not any("bot_data" in what for what in whats)
+
+
+def test_an_excluded_path_has_no_local_copy():
+    assert sweep._excluded("/opt/projects/x/.venv", ["sh:**/.venv"])
+    assert not sweep._excluded("/opt/projects/x/data", ["sh:**/.venv"])
+
+
+def test_an_old_restore_on_the_backup_host_is_listed(monkeypatch):
+    fresh = datetime.now(timezone.utc).timestamp()
+    monkeypatch.setattr(sweep, "run", fake_remote([("for d in", (
+        f"dir\t/opt/backups/88\t{fresh:.0f}\n"
+        "receipt\t/root/task1740-restore-receipt-x.json\t2026-12-02T18:46:00Z\tTrue\n"))]))
+    conf = {"host": "155", "directories": ["/opt/backups/88"], "receipts": "/root/r*.json", "restore_max_days": 14}
+    facts, listed = sweep._store(conf, {"ssh": ["88", "root@155"]})
+    assert facts["last_restore"]["at"].startswith("2026-12-02")
+    assert [entry["key"] for entry in listed] == ["backup:155:restore-age"]
+    assert "02.12.2026" in listed[0]["what"]
+
+
+# --- the robot: signals against orders ------------------------------------------------
+
+def robot_letter(day, bets, halted=False, unfilled=None):
+    lines = [f"@@ /logs/daily-report-{day}.txt", "КОРОТКО",
+             "Работа контура: " + ("остановлен — нет связи" if halted else "в порядке — без остановов."),
+             "ПОЧЕМУ НЕ ИСПОЛНИЛОСЬ"]
+    lines += [f"  {text}" for text in unfilled or []] or ["  Неожиданно неисполненных заявок нет."]
+    lines += ["РЕШЕНИЯ РОБОТА", f"  Решений стратегий: 900; сигналов на вход: {len(bets)}."]
+    for bet, action, reason in bets:
+        lines.append(f"  PD · {bet} · channel_minute: 19 решений · 1 сигнал на вход; {action}")
+        if reason:
+            lines.append(f"    задержки и отказы: {reason}")
+    return "\n".join(lines) + "\n"
+
+
+def test_the_robot_is_healthy_only_when_signals_became_orders(monkeypatch):
+    now = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+    text = (robot_letter("2026-12-20", [("N7-PD", "Дала сигнал на вход и вошла в позицию", "")])
+            + robot_letter("2026-12-21", [("N7-Si", "Дала сигнал на вход; заявка не отправлена", ""),
+                                          ("N7-GD", "Дала сигнал на вход; заявка не отправлена",
+                                           "с 11:08 до 15:00 МСК: new_five_money_incomplete")]))
+    monkeypatch.setattr(sweep, "run", fake_remote([("python3", text)]))
+    facts, listed = sweep.robot_letters({"host": "83", "glob": "/logs/daily-report-*.txt"}, {"ssh": ["83"]}, now)
+    assert facts["healthy"] is False and facts["newest_letter"] == "2026-12-21"
+    assert [day["signals_without_order"] for day in facts["letters"]] == [0, 2]
+    whats = [entry["what"] for entry in listed]
+    assert any("N7-Si" in what and "причина робота: не названа" in what for what in whats)
+    assert any("N7-GD" in what and "new_five_money_incomplete" in what for what in whats)
+
+
+def test_a_missing_letter_or_a_halt_is_not_health(monkeypatch):
+    now = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(sweep, "run", fake_remote([("python3", robot_letter("2026-12-18", [], halted=True))]))
+    facts, listed = sweep.robot_letters({"host": "83", "glob": "/x/*.txt"}, {"ssh": ["83"]}, now)
+    assert facts["healthy"] is False
+    assert {entry["key"] for entry in listed} == {"robot:83:letter-missing", "robot:83:2026-12-18:halt"}
+
+
+def test_a_day_where_every_signal_was_sent_is_healthy(monkeypatch):
+    now = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(sweep, "run", fake_remote([("python3", robot_letter(
+        "2026-12-21", [("N7-PD", "Дала сигнал на вход и отправила заявку", "")]))]))
+    facts, listed = sweep.robot_letters({"host": "83", "glob": "/x/*.txt"}, {"ssh": ["83"]}, now)
+    assert facts["healthy"] is True and listed == []
+
+
+# --- units left behind ---------------------------------------------------------------
+
+def test_product_units_away_from_their_installation_are_listed(monkeypatch):
+    table = {"products": [
+        {"name": "robot", "host": "83", "path": "/opt/projects/engine", "branch": "deploy/x until y, then master",
+         "services": ["engine.service"]},
+        {"name": "bot", "host": "88", "path": "/opt/projects/bot", "branch": "master", "services": ["bot.service"]}]}
+
+    def run(host, argv, timeout=60):
+        name = host["ssh"][0]
+        command = " ".join(argv)
+        if "symbolic-ref" in command:
+            out = {"83": "detached 2ca5420", "88": "feature"}[name]
+        elif name == "88":
+            out = ("Id=bot.service\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled\n"
+                   "WorkingDirectory=/opt/projects/bot\nMainPID=7\nCwd=/opt/projects/bot\n\n"
+                   "Id=engine.service\nLoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n"
+                   "WorkingDirectory=/opt/projects/engine\nMainPID=0\n\n")
+        else:
+            out = ("Id=bot.service\nLoadState=not-found\nActiveState=inactive\n\n"
+                   "Id=engine.service\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled\n"
+                   "WorkingDirectory=/opt/projects/engine\nMainPID=9\nCwd=/opt/old-engine\n\n")
+        return type("R", (), {"stdout": out, "returncode": 0, "stderr": ""})()
+    monkeypatch.setattr(sweep, "run", run)
+    facts, listed = sweep.orphan_units(table, {"83": {"ssh": ["83"]}, "88": {"ssh": ["88"]},
+                                               "155": {"ssh": ["155"], "read_only": True}})
+    whats = sorted(entry["what"] for entry in listed)
+    assert whats == [
+        "bot: /opt/projects/bot на ветке feature, а выпускается master",
+        "robot: юнит engine.service остался (inactive/disabled) на 88, а продукт установлен на 83",
+        "robot: юнит engine.service работает из /opt/old-engine, а продукт установлен в /opt/projects/engine",
+    ]
+    assert {"host": "83", "product": "robot", "checkout": "detached 2ca5420", "released": "deploy/x"} in facts
 
 
 def test_remote_hops_nest_their_quoting(monkeypatch, tmp_path):
