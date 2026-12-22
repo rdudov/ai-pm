@@ -357,6 +357,30 @@ def test_last_attempt_sends_the_temporary_gap(home):
     assert edition["composition"]["insufficient"] == ["7"]  # carried to the next edition
 
 
+def test_carried_work_with_a_silent_source_retries_then_goes_as_a_named_gap(home):
+    """Round 2, 22.12.2026: carried work whose source still does not answer."""
+    first = (CUT - timedelta(hours=45)).isoformat()  # 20.12 11:00 МСК
+    data = composed(gap=True)
+    data.update(gap="Отчёт одной работы снова не дочитан, она перенесена повторно.",
+                carried={"7": first}, extras=["Стопы проверены", "Сборка обновлена"])
+    with contextlib.ExitStack() as stack:
+        for patch in composing(data):
+            stack.enter_context(patch)
+        mail = stack.enter_context(mock.patch.object(tick, "send_mail", return_value="gmail-22"))
+        early = quiet(lambda: daily.maybe_send(CUT))
+        assert early["code"] == "TemporaryGap"
+        mail.assert_not_called()
+        result = quiet(lambda: daily.maybe_send(CUT + timedelta(hours=2)))  # 10:00, last attempt
+    assert result["action"] == "send" and not result.get("partial")
+    body = mail.call_args.args[1]
+    assert ("Не сверено: Отчёт одной работы снова не дочитан, она перенесена повторно. "
+            "Повторно, не сверены с 20.12 11:00 МСК: 1 работа. "
+            "Вернётся в следующую оперативку.") in body
+    assert "Стопы проверены" in body and "Сборка обновлена" in body
+    # The next edition reads it again from where it was first missed.
+    assert daily.carried_tasks(DAY + timedelta(days=1), CUT + timedelta(days=1)) == {"7": first}
+
+
 def test_held_edition_goes_at_the_deadline_instead_of_a_partial_one(home):
     with contextlib.ExitStack() as stack:
         for patch in composing(composed(gap=True)):

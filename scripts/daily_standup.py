@@ -100,9 +100,9 @@ def window_start(day: date, cut: datetime) -> datetime:
 def carried_tasks(day: date, cut: datetime) -> dict[str, str]:
     """Tasks the last edition before this date could not reconcile.
 
-    Each comes back with the start of the window it was missed in. The next
-    complete edition must settle it (standup_activity.validate refuses a second
-    gap for it), and a partial edition carries it on, so none is dropped unseen.
+    Each comes back with the start of the window it was first missed in. A
+    complete edition that still cannot reconcile it names it again and keeps that
+    start (`carried`); a partial edition carries it on, so none is dropped unseen.
     """
     with outbound.Ledger() as ledger:
         editions = ledger.thread("portfolio").get("daily_editions", [])
@@ -424,9 +424,10 @@ insufficient — только временная причина: источни�
 в итоги, а в gap одной строкой до 300 знаков назови, по каким работам сверка не
 сложилась и что это меняет; программа добавит, что они вернутся в следующую
 оперативку. Без insufficient gap пуст. Постоянная причина — не insufficient.
-Кандидат с window_start прошёл прежнюю оперативку пробелом: его окно начинается там,
-и сверить его нужно сейчас — result (с undated при необходимости), no_change или
-outside_scope; insufficient для него не принимается.
+Кандидат с window_start прошёл прежнюю оперативку пробелом: его окно начинается там.
+Сверяй его так же, как остальные; если его источник снова не ответил — это снова
+insufficient, и в gap назови его как перенесённый повторно; программа допишет, с
+какого времени он не сверен.
 Потом сравни отдельные исходы с первичным текстом. Если два источника подтверждают
 одно и то же действие, вывод и существенные оговорки, свяжи с обзором один исход.
 У второго в results укажи duplicate_of с id именно этого результата и
@@ -810,7 +811,16 @@ def gap_line(data: dict) -> str:
     """Work the edition could not reconcile; it returns in the next edition."""
     if not isinstance(data.get("gap"), str) or not data["gap"].strip():
         return ""
-    return f"Не сверено: {data['gap'].strip()} Вернётся в следующую оперативку."
+    line = f"Не сверено: {data['gap'].strip()}"
+    again = [standup_activity.instant(since) for key, since in (data.get("carried") or {}).items()
+             if key in {str(task) for task in data.get("insufficient") or []}]
+    if again:
+        count = len(again)
+        noun = ("работа" if count % 10 == 1 and count % 100 != 11 else
+                "работы" if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14 else "работ")
+        line += (f" Повторно, не сверены с {min(again).astimezone(DAY_ZONE):%d.%m %H:%M} МСК:"
+                 f" {count} {noun}.")
+    return line + " Вернётся в следующую оперативку."
 
 
 def unchanged_line(unchanged: list[str]) -> str:

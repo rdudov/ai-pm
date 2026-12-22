@@ -1056,15 +1056,25 @@ def test_carried_task_returns_with_its_own_window(runtime):
         activity.validate(value, plain)
 
 
-def test_carried_task_is_settled_not_carried_again(runtime):
-    """A gap carries a task once; the next edition settles it, undated if it must."""
+def test_carried_task_with_a_silent_source_is_a_gap_again(runtime):
+    """Round 2, 22.12.2026: carried work had no honest way to stay unreconciled."""
     earlier = NOW - timedelta(hours=30)
     task(runtime, 1, stamp=earlier + timedelta(hours=1))
+    task(runtime, 2)
     inventory = activity.collect(NOW, 'UTC', carried={'1': earlier.isoformat()})
-    value = document(inventory, 'insufficient')
-    value['gap'] = 'Не подтверждена доставка письма по одной работе.'
-    with pytest.raises(ValueError, match='Перенесённая работа'):
-        activity.validate(value, inventory)
+    [carried] = [key for key, unit in activity.assessment_units(inventory).items()
+                 if unit.get('window_start')]
+    value = document(inventory)
+    row = next(row for row in value['activity_assessments'] if row['id'] == carried)
+    row['disposition'] = 'insufficient'
+    row.pop('results')
+    value['rows'] = [line for line in value['rows'] if line['result_ids'] != [carried + '/1']]
+    value['gap'] = 'Отчёт работы по доставке письма снова не дочитан; она перенесена повторно.'
+    value['carried'] = {'99': earlier.isoformat()}  # the model cannot set it
+    activity.validate(value, inventory)
+    assert value['insufficient'] == ['1']
+    assert value['carried'] == {'1': earlier.isoformat()}
+    assert value['rows']  # the other work of the day is still reported
 
 
 def test_undated_result_is_reported_without_a_window_check(runtime):

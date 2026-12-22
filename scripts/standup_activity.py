@@ -752,7 +752,7 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
         raise ValueError("Каждый кандидат суток требует ровно одну оценку; чужие id запрещены")
     window_start, end = (instant(inventory["window"][key]) for key in ("start", "end"))
     seen_results, result_tasks, duplicates = set(), {}, []
-    gaps = []
+    gaps, again = [], {}
     takeaways, stages = set(), {}
     for row in decisions:
         disposition = row["disposition"]
@@ -764,15 +764,17 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
             # A temporary cause only (a source did not answer or was not read
             # through): the standup retries while there is time, and the last
             # attempt names it as a gap; its task comes back in the next edition
-            # with this window's start. Work carried that way must be settled
-            # there, so nothing is carried forward silently. A cause no later
-            # window removes is an undated result instead (owner, 22.12.2026).
+            # with this window's start. Carried work is no different: if its
+            # source still does not answer, it is a gap again and keeps its
+            # original start (`carried`), so nothing is dropped and nothing is
+            # forced closed. A cause no later window removes is an undated
+            # result instead (owner, 22.12.2026).
             if row.get("results"):
                 raise ValueError("Результат разрешён только подтверждённому основанию")
-            if candidates[row["id"]].get("window_start"):
-                raise ValueError("Перенесённая работа сверяется в этом выпуске: result (при "
-                                 "необходимости без подтверждённого времени), no_change или outside_scope")
-            gaps.append(candidates[row["id"]]["task_id"])
+            unit = candidates[row["id"]]
+            gaps.append(unit["task_id"])
+            if unit.get("window_start"):
+                again[str(unit["task_id"])] = unit["window_start"]
             continue
         if disposition == "result":
             if not isinstance(row.get("results"), list) or not row["results"]:
@@ -882,6 +884,10 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
         raise ValueError("Строка пробела без неподтверждённой работы")
     if gaps:
         data["insufficient"] = sorted(set(gaps))
+    # Set by the code only: the next edition reads these starts back.
+    data.pop("carried", None)
+    if again:
+        data["carried"] = again
 
 
 def main() -> None:
