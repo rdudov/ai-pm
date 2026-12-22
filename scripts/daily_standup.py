@@ -373,7 +373,7 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 "results":[{{"id":"id основания/порядковый номер","at":"ISO8601 с зоной",
 "finding":"внутренний вывод по действию и результату","evidence_indexes":[0],
 "takeaway":"краткий вывод о действии и итоге"}}]}}],
-"questions":[{{"question":"выбор","recommendation":"совет","tradeoff":"цена","task_ids":["задачи, которых касается"]}}],
+"questions":[{{"question":"выбор","recommendation":"совет без вводного «Рекомендую» (его ставит программа)","tradeoff":"цена","task_ids":["задачи, которых касается"]}}],
 "actions":[{{"text":"что владельцу нужно сделать самому","task_ids":[]}}],
 "decided":[{{"text":"что ты решил и делаешь сам — одна фраза","task_ids":[]}}],
 "deviations":[{{"text":"что случилось, что это значит, что делаешь","rows":[0]}}],
