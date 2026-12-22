@@ -206,7 +206,7 @@ def test_new_items_are_written_once_and_not_repeated(monkeypatch, quiet_machine)
     monkeypatch.setattr(sweep, "sweep", fake_sweep([unit]))
     first = sweep.maybe_run(MONDAY_NOON, None, letter)
     assert first["action"] == "sent" and len(letters) == 1
-    assert letters[0][2] == f"server-sweep:{sweep._week(MONDAY_NOON)}"
+    assert letters[0][2].startswith(f"server-sweep:{sweep._week(MONDAY_NOON)}:")
     second = sweep.maybe_run(MONDAY_NOON + timedelta(days=7), first, letter)
     assert second["action"] == "quiet" and len(letters) == 1
     # Gone and back again is new again.
@@ -271,6 +271,21 @@ def test_a_broken_sweep_wakes_once_with_its_reason_and_tells_the_owner_once(monk
     monkeypatch.setattr(sweep, "sweep", fake_sweep([unit]))
     passed = sweep.maybe_run(MONDAY_NOON + timedelta(hours=2), again, letter)
     assert passed["action"] == "quiet" and passed["event"] is None
+
+
+def test_a_second_sweep_of_the_week_with_other_news_is_a_new_letter(monkeypatch, quiet_machine):
+    letters, letter = quiet_machine
+    first_unit = sweep.item("unit", "83", "юнит x в состоянии failed", key="x")
+    monkeypatch.setattr(sweep, "sweep", fake_sweep([first_unit]))
+    first = sweep.maybe_run(MONDAY_NOON, None, letter)
+    # Rerun in the same week after new checks found something else.
+    second_unit = sweep.item("copies", "dev", "/srv/archive/x: только на dev", key="/srv/archive/x")
+    monkeypatch.setattr(sweep, "sweep", fake_sweep([first_unit, second_unit]))
+    second = sweep.maybe_run(MONDAY_NOON + timedelta(hours=1), {**first, "week": None}, letter)
+    assert second["action"] == "sent" and letters[0][2] != letters[1][2]
+    # The same letter again (a crash before the record was saved) keeps its id.
+    again = sweep.maybe_run(MONDAY_NOON + timedelta(hours=2), {**first, "week": None}, letter)
+    assert letters[2][2] == letters[1][2] and again["action"] == "sent"
 
 
 def test_an_undelivered_letter_does_not_wake_every_hour(monkeypatch, quiet_machine):

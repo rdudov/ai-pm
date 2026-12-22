@@ -1092,7 +1092,14 @@ def maybe_run(moment: datetime, previous: dict | None,
         record["woke_week"] = week
     if not result["cleaned"] and not result["new_keys"]:
         return {**record, "action": "quiet", "reason": "нечего убирать и нового в списке нет"}
-    delivery = letter(ABOUT.format(hosts=hosts), letter_facts(result, path, conf), f"server-sweep:{result['week']}")
+    # Delivery drops an event id it has already delivered. The id names what
+    # the letter is about, so a retry of the same letter after a crash is
+    # dropped, while a second sweep of the week with other news is sent.
+    about = hashlib.sha256(json.dumps([result["new_keys"], sorted(
+        entry.get("path") or json.dumps(entry, sort_keys=True, ensure_ascii=False)
+        for entries in result["cleaned"].values() for entry in entries)], ensure_ascii=False).encode()).hexdigest()[:12]
+    delivery = letter(ABOUT.format(hosts=hosts), letter_facts(result, path, conf),
+                      f"server-sweep:{result['week']}:{about}")
     sent = bool(delivery.get("delivered")) or delivery.get("action") == "drop"
     return {**record, "action": "sent" if sent else "fail",
             "reason": delivery.get("reason"),
