@@ -2,7 +2,10 @@
 
 Private installation regular_jobs entries provide id, title, unit and journal_argv.
 The argv must read JSON journal history including the last successful run. No
-commands or host addresses are invented here. Delivery history supplies the
+commands or host addresses are invented here. An entry may name
+`findings_exit_status`: exit codes with which the job finished its whole run
+and reported what it found (a check that exits 1 when it has remarks). systemd
+records such a run as failed; here it counts as a completed run. Delivery history supplies the
 cutoff for recovered incidents; ongoing incidents remain visible every day.
 """
 from __future__ import annotations
@@ -21,6 +24,9 @@ MAX_SOURCES = 16
 
 def summarize(rows: list[dict], config: dict, moment: datetime) -> dict:
     unit = config['unit']
+    findings = {f"{unit}: Main process exited, code=exited, status={code}/"
+                for code in config.get('findings_exit_status', [])}
+    reported = False
     failure_since = None
     last_success = None
     episodes = []
@@ -30,6 +36,12 @@ def summarize(rows: list[dict], config: dict, moment: datetime) -> dict:
             continue
         message = row.get('MESSAGE', '')
         # Native unit terminal records, not a classifier of exception prose.
+        if any(message.startswith(prefix) for prefix in findings):
+            reported = True
+            continue
+        if reported and message == f"{unit}: Failed with result 'exit-code'.":
+            message = f'{unit}: Deactivated successfully.'
+        reported = False
         if message.startswith(f"{unit}: Failed with result ") or message.startswith(f'Failed to start {unit} '):
             if failure_since is None:
                 failure_since = at

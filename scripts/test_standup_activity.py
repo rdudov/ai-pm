@@ -14,6 +14,7 @@ from unittest import mock
 import pytest
 
 import daily_standup as daily
+from test_daily_standup import letter
 import outbound
 import process_map_state as observer
 import product_memory
@@ -76,14 +77,13 @@ def document(inventory, disposition='result'):
                               'evidence_indexes':list(range(len(evidence)))}]
                               if disposition == 'result' else [])})
         if disposition == 'result':
-            results.append({'direction': 'alpha', 'task_ids': [candidate['task_id']],
+            results.append({'thread': 'alpha', 'task_ids': [candidate['task_id']],
                             'work': 'Измерение',
                             'result_ids': [candidate['id'] + '/1'],
                             'outcome_ids': [], 'plan_indexes': []})
-    return {'intro': 'Продолжаю план.', 'headline': 'Получены результаты', 'plans': [],
-            'outcomes': [], 'extras': [], 'removed': [], 'waiting': [],
-            'waiting_count': 0, 'questions': [], 'quiet': False,
-            'activity_assessments': decisions, 'rows': results}
+    return letter({'intro': 'Продолжаю план.', 'headline': 'Получены результаты', 'plans': [],
+                   'outcomes': [], 'removed': [], 'questions': [], 'quiet': False,
+                   'activity_assessments': decisions, 'rows': results})
 
 
 def test_full_inventory_is_not_a_plan_catalogue_status_date_or_first_n_filter(runtime):
@@ -99,7 +99,7 @@ def test_full_inventory_is_not_a_plan_catalogue_status_date_or_first_n_filter(ru
     assert {row['id'] for row in inventory['candidates']} == {str(i) for i in range(1, 21)} | {'99'}
     assert inventory['window'] == {'start': (NOW-timedelta(days=1)).isoformat(),
                                     'end': NOW.isoformat(), 'timezone': 'UTC', 'interval': '(start,end]'}
-    assert inventory['directions']['alpha']['projects'] == ['alpha']
+    assert inventory['threads']['alpha']['projects'] == ['alpha']
     assert not daily.mechanically_empty({'plan':'', 'snapshots':{}, 'threads':{}, 'daily_activity':inventory})
 
 
@@ -174,7 +174,7 @@ def test_closed_coverage_refuses_false_success(runtime, bad):
     if bad == 'foreign': value['activity_assessments'][0]['id'] = '999'
     if bad == 'invisible': value['rows'] = []
     if bad == 'twice': value['rows'] *= 2
-    if bad == 'wrong_direction': value['rows'][0]['direction'] = 'excluded'
+    if bad == 'wrong_direction': value['rows'][0]['thread'] = 'excluded'
     if bad == 'quiet': value['quiet'] = True
     if bad == 'insufficient': value['activity_assessments'][0]['disposition'] = 'insufficient'
     if bad == 'no_quote': value['activity_assessments'][0]['evidence'] = []
@@ -419,7 +419,7 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     value['plans'] = [{'product':'Следующая проверка', 'action':'Проверить иной вариант', 'result':'Сравнение', 'deadline':'Завтра'}]
     value['rows'][0]['plan_indexes'] = [0]
     # The unreadable regular job is news the composer must tell in its words.
-    value['extras'] = ['Журнал копии кода не читается; выясняю, работает ли она.']
+    value['deviations'] = [{'text': 'Журнал копии кода не читается; выясняю, работает ли она.', 'rows': []}]
     value['quiet'] = False
     ledger_path = runtime[0] / 'outbound.json'
     monkeypatch.setattr(outbound, 'LEDGER', ledger_path)
@@ -470,22 +470,22 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     assert 'вопросов' not in str(msg['Subject'])
     for kind in ('plain','html'):
         body = msg.get_body(preferencelist=(kind,)).get_content()
-        assert 'По продуктам' in body and 'За сутки:' not in body
-        assert 'Итоги прежнего плана' not in body
-        assert 'следующих шагов 1' in body
-        assert 'новое' not in body
-        for checked in value['activity_assessments']:
-            for result in checked['results']:
-                assert body.count(result['takeaway']) == 1
+        assert 'По направлениям' in body and 'Работа — идёт. За сутки: идёт 20.' in body
+        assert 'Все работы суток (20) по направлениям — во вложении.' in body
+        assert 'Журнал копии кода не читается' in body
+    attachment = next(part for part in msg.walk() if part.get_filename()).get_content()
+    for checked in value['activity_assessments']:
+        for result in checked['results']:
+            assert attachment.count(result['takeaway']) == 1
     with outbound.Ledger() as ledger:
         actual = ledger.thread('portfolio')['daily_editions'][-1]
     assert len(actual['composition']['outcomes']) == 5
     assert actual['previous_event_id'] == editions[0]['event_id']
     assert len(actual['composition']['rows']) == 20
-    assert actual['html'].count('<table') == 1
-    assert actual['html'].count('<tr>') == 21
-    assert daily.table_rows(actual['composition'])[0]['cells'][3] == 'Проверить иной вариант → Сравнение'
-    assert daily.table_rows(actual['composition'])[-1]['cells'][3:] == ['—', '—']
+    assert '<table' not in actual['html']
+    facts = [daily.standup_letter.row_facts(actual['composition'], row) for row in actual['composition']['rows']]
+    assert facts[0][2] == 'Проверить иной вариант → Сравнение'
+    assert facts[-1][2:] == ['', '']
 
 
 @pytest.mark.parametrize('bad', ['separate', 'blank', 'placeholder', 'too_long', 'line_break', 'unlinked', 'summary',
@@ -527,7 +527,7 @@ def test_no_actual_work_is_assessed_explicitly_and_cannot_be_fabricated_by_fresh
     for disposition in ('no_change','outside_scope'):
         value = document(inventory, disposition)
         activity.validate(value, inventory)
-        value['rows'] = [{'direction': 'alpha', 'task_ids': ['1'], 'work': 'False',
+        value['rows'] = [{'thread': 'alpha', 'task_ids': ['1'], 'work': 'False',
                                    'result_ids': ['1/1'], 'outcome_ids': []}]
         with pytest.raises(ValueError, match='подтверждённ'):
             activity.validate(value, inventory)
@@ -570,16 +570,12 @@ def test_addressed_primary_proof_is_digest_bound_and_confined_before_read(runtim
 
 
 def test_prior_result_without_future_action_stays_in_yesterday_column():
-    value = {'plans':[], 'outcomes':[{'id':'prior','status':'получилось','detail':'Итог закрыт'}],
-             'rows':[{'work':'Законченная проверка','outcome_ids':['prior'],'plan_indexes':[]}],
-             'intro':'', 'headline':'Итог', 'quiet':False,'waiting_count':0,
-             'extras':[], 'questions':[], 'removed':[], 'waiting':[]}
-    for body in (daily.render_plain(value), daily.render_html(value)):
-        assert 'Итоги прежнего плана' not in body
-        assert body.count('Итог закрыт') == 1
-        assert 'По продуктам' in body
-    assert daily.table_rows(value) == [{'product': 'Прочее', 'cells':
-        ['Законченная проверка', '✓ Итог закрыт', '—', '—', '—']}]
+    value = letter({'plans':[], 'outcomes':[{'id':'prior','status':'получилось','detail':'Итог закрыт'}],
+                    'rows':[{'work':'Законченная проверка','outcome_ids':['prior'],'plan_indexes':[],'state':'done'}],
+                    'intro':'', 'headline':'Итог', 'quiet':False, 'questions':[], 'removed':[]})
+    assert 'Сделано: Законченная проверка.' in daily.render_plain(value)
+    assert daily.standup_letter.render_attachment(value, '15.12.2026').count('✓ Итог закрыт') == 1
+    assert daily.standup_letter.row_facts(value, value['rows'][0]) == ['✓ Итог закрыт', '', '', '']
 
 
 def test_manual_product_check_without_run_receipt_or_root_touch_is_candidate(runtime):
@@ -729,9 +725,8 @@ def test_distinct_takeaways_share_a_cell_and_intermediate_stage_requires_same_ro
     row = value['rows'][0]
     row['result_ids'].append('1/2')
     daily.validate_composition(value, [], inventory)
-    assert daily.table_rows(value)[0]['cells'][2].endswith(second['takeaway'])
-    for render in (daily.render_plain, daily.render_html):
-        assert second['takeaway'] in render(value)
+    assert daily.standup_letter.row_facts(value, row)[1].endswith(second['takeaway'])
+    assert second['takeaway'] in daily.standup_letter.render_attachment(value, '15.12.2026')
     second.pop('takeaway')
     with pytest.raises(ValueError, match='Самостоятельный исход'):
         daily.validate_composition(value, [], inventory)
@@ -740,7 +735,7 @@ def test_distinct_takeaways_share_a_cell_and_intermediate_stage_requires_same_ro
         daily.validate_composition(value, [], inventory)
     second['stage_of'] = '1/1'
     daily.validate_composition(value, [], inventory)
-    assert daily.table_rows(value)[0]['cells'][2] == value['activity_assessments'][0]['results'][0]['takeaway']
+    assert daily.standup_letter.row_facts(value, row)[1] == value['activity_assessments'][0]['results'][0]['takeaway']
     row['result_ids'][1] = '1/1'
     with pytest.raises(ValueError,match='Каждый подтверждённый результат'):
         activity.validate(value,inventory)
@@ -757,10 +752,10 @@ def test_prior_outcome_is_visible_unless_it_links_to_a_covering_takeaway(runtime
     value['outcomes'] = [{'id': 'prior', 'status': 'получилось', 'detail': takeaway}]
     daily.validate_composition(value, previous, inventory)
     # The promise's own outcome is «Из плана»; an unmatched result is «Сверх плана».
-    assert daily.table_rows(value)[0]['cells'][1:3] == [f'✓ {takeaway}', takeaway]
+    assert daily.standup_letter.row_facts(value, row)[:2] == [f'✓ {takeaway}', takeaway]
     row['outcome_in_results'] = {'prior': '1/1'}
     daily.validate_composition(value, previous, inventory)
-    assert daily.table_rows(value)[0]['cells'][1:3] == [takeaway, '—']
+    assert daily.standup_letter.row_facts(value, row)[:2] == [takeaway, '']
     row['outcome_in_results'] = {'prior': 'foreign/1'}
     with pytest.raises(ValueError, match='Совпавшее обещание'):
         daily.validate_composition(value, previous, inventory)
@@ -1090,3 +1085,12 @@ def test_undated_result_is_reported_without_a_window_check(runtime):
     result['at'] = (NOW - timedelta(days=5)).isoformat()
     with pytest.raises(ValueError, match='причину вместо at'):
         activity.validate(value, inventory)
+
+
+def test_origin_is_read_from_the_task_header_only(tmp_path):
+    task_md = tmp_path / 'task.md'
+    task_md.write_text('---\nid: 7\norigin: "owner_request"\norigin_ref: "telegram:503:88"\n---\n# T\norigin: product_proposal\n')
+    assert activity.recorded_origin(task_md) == {'kind': 'owner_request', 'ref': 'telegram:503:88'}
+    task_md.write_text('---\nid: 7\n---\n# T\norigin: "owner_request"\n')
+    assert activity.recorded_origin(task_md) is None
+    assert activity.recorded_origin(tmp_path / 'absent.md') is None

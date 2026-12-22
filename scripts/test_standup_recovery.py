@@ -16,12 +16,12 @@ import daily_standup as daily
 import outbound
 import startup_context as startup
 import thread_tick as tick
+from test_daily_standup import letter
 
 AT = datetime(2026, 8, 24, 8, tzinfo=timezone.utc)
-DATA = {"headline": "Work", "quiet": False, "waiting_count": 0,
+DATA = letter({"headline": "Work", "quiet": False,
         "rows": [{"work": "Demo", "outcome_ids": [], "plan_indexes": [0]}], "intro": "Планы дня", "plans": [{"product": "Demo", "action": "Continue",
-        "result": "Ready", "deadline": "Today"}], "questions": [], "outcomes": [],
-        "extras": [], "removed": [], "waiting": []}
+        "result": "Ready", "deadline": "Today"}], "questions": [], "outcomes": [], "removed": []})
 
 
 def composition(packet, local_date, *, snapshot=None, **_deadline):

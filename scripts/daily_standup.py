@@ -13,7 +13,6 @@ import tempfile
 from datetime import date, datetime, time, timedelta, timezone
 from email import policy
 from email.message import EmailMessage
-from html import escape
 from pathlib import Path
 from time import monotonic
 from typing import Callable
@@ -25,6 +24,8 @@ import product_memory  # noqa: E402
 import startup_context  # noqa: E402
 import regular_jobs  # noqa: E402
 import standup_activity  # noqa: E402
+import standup_letter  # noqa: E402
+from standup_letter import render_html, render_plain  # noqa: E402,F401
 
 HOME = Path(__file__).resolve().parents[1]
 ROUTER = HOME / "scripts" / "claude_product_owner.py"
@@ -51,10 +52,12 @@ TICK_BUDGET = timedelta(seconds=1500)
 TICK_INTERVAL = timedelta(minutes=20)
 TICK_LIMIT = timedelta(seconds=1840)
 MODEL_TIMEOUT = 1800
-SHADOW_TIMEOUT = 900
 MAX_COMPOSITION_BYTES = 16 * 1024 * 1024
-OTHER_PRODUCT = "Прочее"
-SHADOW_SKILL = HOME / ".agents" / "skills" / "daily-standup" / "SKILL.md"
+# The backlog changes of the window go to the model inline up to this size; a
+# longer diff is named by address and the model reads it itself.
+MAX_BACKLOG_CHANGES = 30_000
+# Questions of earlier editions the backlog cleanup must not ask again.
+ASKED_BEFORE_EDITIONS = 14
 
 
 def now() -> datetime:
@@ -121,15 +124,34 @@ def carried_tasks(day: date, cut: datetime) -> dict[str, str]:
     return {}
 
 
-def product_names() -> list[str]:
-    """The product table of the task system (products.json), in its own order."""
-    path = product_memory.tasks_repo() / "products.json"
+def backlog_directory() -> Path:
+    """The per-product backlog files (skill `backlog`); a copy for a dry run."""
+    told = os.environ.get("PRODUCT_OWNER_BACKLOG_DIR")
+    return Path(told) if told else product_memory.tasks_repo() / "backlog"
+
+
+def backlog_packet(start: datetime, end: datetime) -> dict:
+    """Where the backlog is, what changed in it during the window and what was asked before.
+
+    The model reads the files and closes entries itself through the skill
+    `backlog`; the standup only shows it the changes and its earlier questions.
+    """
+    directory = backlog_directory()
+    files = sorted(path.name for path in directory.glob("*.md")) if directory.is_dir() else []
+    argv = ["git", "-C", str(directory), "log", "-p", "--no-merges", f"--since={start.isoformat()}",
+            f"--until={end.isoformat()}", "--format=%h %cI %s", "--", "."]
     try:
-        products = json.loads(path.read_text(encoding="utf-8"))["products"]
-        return [str(item["name"]) for item in products]
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"[daily] таблица продуктов не прочитана ({path}): {error}", file=sys.stderr)
-        return []
+        run = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+        changes = run.stdout if run.returncode == 0 else f"git log не прочитан: {run.stderr.strip()[-200:]}"
+    except (OSError, subprocess.TimeoutExpired) as error:
+        changes = f"git log не прочитан: {type(error).__name__}"
+    if len(changes) > MAX_BACKLOG_CHANGES:
+        changes = {"source": " ".join(argv), "chars": len(changes), "read_before_decision": True}
+    with outbound.Ledger() as ledger:
+        editions = ledger.thread("portfolio").get("daily_editions", [])[-ASKED_BEFORE_EDITIONS:]
+    asked = [{"edition": edition.get("event_id"), **row} for edition in editions
+             for row in ((edition.get("composition") or {}).get("cleanup") or {}).get("ask", [])]
+    return {"directory": str(directory), "files": files, "changes": changes, "asked_before": asked}
 
 
 def source_packet(moment: datetime, *, snapshot: Path | None = None,
@@ -149,7 +171,8 @@ def source_packet(moment: datetime, *, snapshot: Path | None = None,
               "regular_jobs": regular_jobs.collect(moment),
               "daily_activity": standup_activity.collect(moment, str(DAY_ZONE), snapshot=snapshot,
                                                          start=start, carried=carried),
-              "products": product_names(),
+              "directions": product_memory.directions(),
+              "backlog": backlog_packet(start or moment - timedelta(hours=24), moment),
               "recent_letters": startup_context.fit(
                   recent, startup_context.reference(recent, str(outbound.LEDGER)),
                   20_000, "daily recent letters")}
@@ -288,7 +311,7 @@ def validate_plans(plans) -> None:
 
 
 def validate_composition(data: dict, editions: list[dict], activity: dict | None = None,
-                         *, snapshot: Path | None = None) -> None:
+                         *, snapshot: Path | None = None, directions: list[dict] | None = None) -> None:
     validate_plans(data["plans"])
     previous = editions[-1].get("plans", []) if editions else []
     ids = [row["id"] for row in previous]
@@ -311,20 +334,29 @@ def validate_composition(data: dict, editions: list[dict], activity: dict | None
             raise ValueError("Повтор плана требует другого подхода или вопроса владельцу")
     if activity is not None:
         standup_activity.validate(data, activity, snapshot=snapshot)
-    validate_compact(data)
+    validate_letter(data, directions or [], activity)
 
 
 def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> str:
     snapshot_option = f" --snapshot {json.dumps(str(snapshot), ensure_ascii=False)}" if snapshot is not None else ""
-    return f"""Составь короткую оперативку на {local_date}. Верни только JSON:
+    return f"""Составь оперативку на {local_date}: письмо по направлениям. Верни только JSON:
 {{"intro":"коротко о предшественнике", "headline":"главное событие для темы",
 "previous_edition_reads":[{{"source":"адрес полного тела прежнего выпуска","quote":"его точная короткая цитата"}}],
 "outcomes":[{{"id":"прежний id","status":"получилось|частично|перенесено|снято",
 "detail":"краткий итог","deadline":"при переносе — когда","approach":"другой путь"}}],
 "plans":[{{"product":"предмет работы без внутренних номеров","action":"действие","result":"результат","deadline":"срок"}}],
-"rows":[{{"product":"точное имя из products или «Прочее»","work":"предмет работы без внутренних номеров",
+"directions":[{{"key":"ключ направления","state":"broken|waiting_owner|stalled|in_progress|done",
+"status":"одна-две фразы: что верхнеуровнево происходит в направлении",
+"progress":{{"done":0,"total":0,"counts":"что считается","source":"адрес перечня шагов"}}}}],
+"new_directions":[{{"key":"латиница-через-дефис","title":"имя для владельца","basis":"по каким связям выделено"}}],
+"rows":[{{"work":"предмет работы без внутренних номеров","direction":"ключ направления",
+"priority":"asked|breakage|other",
+"origin":{{"kind":"owner_request|product_breakage|product_proposal|followup|unknown","recorded":false,"basis":"откуда видно"}},
+"state":"broken|waiting_owner|stalled|in_progress|done","attention":true,
+"line":"фраза для письма: что произошло и что это значит",
+"progress":{{"done":0,"total":0,"counts":"что считается","source":"адрес перечня шагов"}},
 "outcome_ids":["связанные прежние обещания"],"plan_indexes":[0],
-"direction":"ключ действующего направления из daily_activity.directions",
+"thread":"ключ из daily_activity.threads",
 "task_ids":["id задач этих результатов"],"result_ids":["id подтверждённых исходов"],
 "outcome_in_results":{{"id совпавшего прежнего обещания":"id видимого вывода этой строки"}}}}],
 "activity_assessments":[{{"id":"id кандидата ИЛИ его observations из daily_activity","disposition":"result|no_change|outside_scope|insufficient",
@@ -332,19 +364,69 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 "evidence":[{{"source":"точный адрес из sources основания","quote":"дословный фрагмент первичного источника"}}],
 "results":[{{"id":"id основания/порядковый номер","at":"ISO8601 с зоной",
 "finding":"внутренний вывод по действию и результату","evidence_indexes":[0],
-"takeaway":"краткий вывод для ячейки Из плана или Сверх плана"}}]}}],
-"extras":["важная новость"],"removed":[],"waiting":["понятное важное ожидание"],
-"waiting_count":0,"quiet":false,
-"gap":"строка пробела при insufficient, иначе пусто",
-"questions":[{{"question":"выбор","recommendation":"совет","tradeoff":"цена"}}]}}
-Порядок: решения владельца (вопросы), главное (до трёх), таблица по продуктам,
-ожидания и снятое. Колонки: Работа | Из плана | Сверх плана | Дальше → результат | Срок.
-Каждая строка относится к одному продукту: rows.product — точное имя из products
-(таблица продуктов системы задач), работа вне них — «Прочее». Строки программа
-сгруппирует по продуктам, продукты без строк перечислит одной строкой «Без изменений».
+"takeaway":"краткий вывод о действии и итоге"}}]}}],
+"questions":[{{"question":"выбор","recommendation":"совет","tradeoff":"цена","task_ids":["задачи, которых касается"]}}],
+"actions":[{{"text":"что владельцу нужно сделать самому","task_ids":[]}}],
+"decided":[{{"text":"что ты решил и делаешь сам — одна фраза","task_ids":[]}}],
+"deviations":[{{"text":"что случилось, что это значит, что делаешь","rows":[0]}}],
+"cleanup":{{"closed":[{{"what":"что закрыл","why":"сделано или потеряло актуальность — почему","product":"файл бэклога"}}],
+"ask":[{{"what":"что","question":"вопрос владельцу","product":"файл бэклога"}}],
+"contradictions":[{{"what":"что с чем расходится","already_recorded":false}}]}},
+"removed":[],"quiet":false,
+"gap":"строка пробела при insufficient, иначе пусто"}}
+Порядок письма: нужно от владельца (questions, actions), решил сам (decided), по направлениям
+(у каждого состояние, фраза status и работы), отклонения, уборка бэклога. Письмо читают с
+телефона: все работы суток программа положит во вложение, по вкладке на направление, а в
+теле оставит у направления только открытые работы, которые владелец просил, поломки и
+достойное внимания, и строку «Сделано». Массивы могут быть пустыми.
+Направления. Перечень — directions источника: ключ и имя хранит продакт, и по нему письмо
+группируется изо дня в день одинаково. Отнеси каждую строку rows к существующему направлению
+по явной связи (цель, проект задачи, родительская задача, строка плана), а не по похожему
+слову. Новое направление предлагай в new_directions, только если работа не относится ни к
+одному существующему: оно сохранится в перечне. Пока перечень пуст, выведи его из данных:
+направление — продукт или крупная программа, о которых владелец думает отдельно; столько,
+сколько он удержит в голове, а мелочь — к ближайшему по связи. В directions ответа — по одной
+записи на каждое направление, у которого есть строки; state — по его строкам.
+Приоритет строки. asked — владелец сам попросил. Если у кандидата daily_activity есть origin
+(поле шапки задачи, его ставит создатель задачи), возьми kind оттуда и поставь recorded=true:
+owner_request — это asked, product_breakage — breakage. Без поля выведи происхождение из
+дословных входов задачи (Inputs, user-verbatim.json, ответ владельца в письме), поставь
+recorded=false и назови основание в basis; не установить — kind unknown. Работа, которую
+продакт начал сам ради цели владельца, — не asked. breakage — поломка работающего сервиса,
+данных или регулярной работы, найденная продактом или его проверками, и её починка. other —
+остальное: улучшения, предложенные продактом, хвосты прежних задач. attention: у asked и
+breakage всегда true; у other true, только если работа актуальна, реально движется за сутки
+и влияет на то, что владелец получает или решает.
+Состояние: done — сделано и проверено; in_progress — идёт; stalled — стоит или ждёт события;
+waiting_owner — ждёт ответа или действия владельца из questions, actions или cleanup.ask;
+broken — сломано и ещё не починено.
+progress «сколько из скольки» — только там, где есть настоящий перечень шагов: родительская
+задача с перечнем дочерних, серия задач одной цели, перечень этапов в постановке. Посчитай
+по первичным записям, назови в counts, что считается, в source — адрес перечня. Где перечня
+нет — progress опусти; знаменатель и проценты не выдумывай.
+Вопросы. Прежде чем вынести вопрос, проверь его по разделу «Как принимать решения» в
+AGENTS.md: мог бы владелец ответить иначе? Если из фактов, цели, ограничений и прежних
+решений следует один разумный вариант, это decided, а не вопрос; ручное действие владельца —
+actions. Решение одно во всём письме: работа и направление, по которым ты решил сам, не стоят
+waiting_owner, а отклонение не говорит, что ждёт его решения. Прежний неотвеченный вопрос
+допустим; не придумывай вопросы.
+Отклонения (deviations, до трёх) — обязательные новости required_job_news (все) и другие
+отклонения от обычного хода, важные владельцу сейчас. Если отклонение — то же событие, что
+строка rows, укажи её индекс в rows: письмо покажет событие один раз.
+Уборка бэклога — побочный результат этого же прохода. Бэклог — файлы backlog.directory
+(по одному на продукт, навык backlog), его изменения за сутки — backlog.changes. Сверь очередь,
+паузы и ожидания бэклога и плана (now, next, paused, contradictions) с тем, что показывают
+задачи и цели: что сделано, но не закрыто; что потеряло актуальность; что противоречит другой
+строке или фактам. Где владелец не ответил бы иначе (раздел «Как принимать решения»), закрой
+сам по навыку backlog: правка файла, коммит «Backlog <продукт>: …» и push, и назови в
+cleanup.closed. Перед закрытием посмотри git log этих файлов после конца окна: закрытое этой
+оперативкой в прежней попытке не закрывай второй раз, а назови в closed. Где нужен его выбор
+(его пауза, запрет, продуктовое решение), — cleanup.ask с вопросом; вопрос из
+backlog.asked_before не задавай повторно. Противоречие — в cleanup.contradictions,
+already_recorded=true, если оно уже есть в plan. Только настоящие находки с основанием.
 Каждый прежний id получает один outcomes. Каждый неснятый итог привяжи один раз
-в rows.outcome_ids, каждый шаг — в rows.plan_indexes. Массивы могут быть пустыми.
-У строки без подтверждённых исходов опусти direction, task_ids и result_ids.
+в rows.outcome_ids, каждый шаг — в rows.plan_indexes.
+У строки без подтверждённых исходов опусти thread, task_ids и result_ids.
 outcome_in_results опусти, если совпадений нет.
 daily_activity перечисляет кандидатов. Для каждого открой полные findings/verification
 при наличии и датированные основания. В product_records адреса свежих материалов
@@ -447,41 +529,36 @@ takeaway в той же строке, если исход лишь этап то
 от запуска, задержку данных от нуля и ожидание от сделанного. Детали оставь
 в finding и evidence. Если вывод относится к промежуточному состоянию, обозначь
 время или этап. takeaway не содержит внутренних номеров, путей и служебных деталей.
-Программа соединит takeaway по порядку result_ids через «; »: итог, указанный в
-outcome_in_results, пойдёт в «Из плана», остальные — в «Сверх плана».
+Во вложении под фразой line строки программа соединит takeaway по порядку result_ids
+через «; »: итог, указанный в outcome_in_results, пойдёт в «Из плана», остальные — в
+«Сверх плана». line пишешь ты: одна фраза до 200 знаков для владельца — что произошло
+и что это значит, без номеров задач, путей и хешей; оговорку договаривай.
 Отдельного summary нет. Дела одной задачи могут занять разные строки. Краткие
-связанные выводы могут стоять в одной строке, если ячейка укладывается в 90 знаков.
+связанные выводы могут стоять в одной строке, если поле укладывается в 90 знаков.
 Сопоставь работу с прежним обещанием и следующим шагом по смыслу. В «Из плана»
 добавляются исходы связанных обещаний из outcomes со знаками ✓, ◐, →.
 Если весь существенный итог обещания, включая срок и подход при переносе,
 уже выражен в одном takeaway этой строки, укажи эту пару в outcome_in_results.
 Иначе оставь итог обещания отдельным текстом в outcomes. При нехватке места
-раздели строки. Снятое с ✗ отдельно. Строка только с новым шагом получает прочерк.
-Завершённое, остановленное и внеплановое оставь в таблице с итогом. Если продолжения
+раздели строки. Снятое с ✗ отдельно.
+Завершённое, остановленное и внеплановое оставь строкой с итогом. Если продолжения
 нет, plan_indexes пуст; не придумывай действие или срок.
-Все ячейки в одну строку до 90 знаков. Максимум восемь строк с новыми шагами.
+Все поля итогов и шагов в одну строку до 90 знаков. Максимум восемь строк с новыми шагами.
 Число строк с результатом без будущего шага зависит от сделанных дел.
-Один итог не повторяй в Главном и таблице. Число plans означает только будущие
-шаги, не число работ за сутки. quiet запрещён при наличии result.
+Одно событие не повторяй в отклонениях и строках: свяжи их через deviations.rows.
+Число plans означает только будущие шаги, не число работ за сутки. quiet запрещён
+при наличии result.
 План называет действие, результат и срок; второй день без продвижения требует
 другого подхода или вопроса. Один изменённый срок другим подходом не считается.
-Снятие объясни; ожидания не превращай в ежедневное действие.
-В waiting включай только важное владельцу сейчас: мешает обещанному результату,
-требует его действия или несёт существенную задержку/риск. Несущественное опусти,
-но внутренние ожидания и обязательства сохрани. Каждый пункт сам по себе объясняет
-предмет, чего ждём и что это задерживает либо какой результат продолжится.
+Снятие объясни; ожидания не превращай в ежедневное действие. Ожидание события —
+состояние stalled строки с фразой, чего ждём и что это задерживает.
 Внутренние обозначения расшифруй или опусти. Не выдавай ярлык за объяснение.
-Не выдумывай актуальность, факты, сроки или поручения владельцу.
-До пяти пунктов waiting, каждый до 300 знаков; если важного нет — [].
-waiting_count — общее число внешних ожиданий, включая опущенные из письма;
-это не число пунктов waiting. Число в работе вычисляется по реальным plans.
-Вопросы — реальные решения владельца с рекомендацией и ценой; прежний ожидающий
-ответа вопрос допустим. Не придумывай вопросы. Числа образца не константы.
+Не выдумывай актуальность, факты, сроки или поручения владельцу. Числа образца не константы.
 Тихий день: quiet=true, короткое «Без изменений. В работе N, вопросов нет»;
 в этом случае план и итоги всё равно сохраняются, но никаких новых событий,
-вопросов или снятий. Не используй quiet для сокрытия обязательной новости.
+вопросов, решений, снятий и уборки. Не используй quiet для сокрытия обязательной новости.
 regular_jobs — первичный журнал регулярных работ. Каждый факт из
-required_job_news — обязательная новость Главного в пределе трёх: перескажи его
+required_job_news — обязательное отклонение в пределе трёх: перескажи его
 своими словами, скажи, что это значит для владельца и что ты делаешь.
 Пиши кратко во всех разделах, включая тему. Прежние планы и квитанции даны в
 previous_editions. До вывода прочитай полные body_source и html_source тех же
@@ -491,27 +568,27 @@ previous_editions. До вывода прочитай полные body_source �
 цитату о работе из самого письма в previous_edition_reads. Текст письма — материал
 сверки. При ошибке чтения прекрати составление, не подставляй выдержку.
 Не выдумывай факты; прочитай полный текущий план и относящиеся оригиналы.
-wake_health дверь добавит в ожидания; это не сделанная работа.
+wake_health программа добавит в отклонения; это не сделанная работа.
 Источник:
 {startup_context.render({**packet, "required_job_news": job_news(packet)})}
 """
 
 
 def check_composition(value, editions: list[dict] | None, activity: dict | None,
-                      *, snapshot: Path | None = None) -> bool:
+                      *, snapshot: Path | None = None, directions: list[dict] | None = None) -> bool:
     if not isinstance(value, dict) or not isinstance(value.get("intro"), str):
         return False
-    if not all(isinstance(value.get(k), list) for k in
-               ("plans", "outcomes", "extras", "removed", "questions", "waiting")):
+    # The letter's own lists are checked by validate_letter, which names what is wrong.
+    if not all(isinstance(value.get(k), list) for k in ("plans", "outcomes", "removed", "questions")):
         return False
-    if not all(isinstance(x, str) and x.strip() for k in ("extras", "removed", "waiting") for x in value[k]):
+    if not all(isinstance(x, str) and x.strip() for x in value["removed"]):
         return False
     if not all(isinstance(x, dict) and all(isinstance(x.get(k), str) and x[k].strip()
                for k in keys) for name, keys in
                (("outcomes", ("id", "status", "detail")),
                 ("questions", ("question", "recommendation", "tradeoff"))) for x in value[name]):
         return False
-    validate_composition(value, editions or [], activity, snapshot=snapshot)
+    validate_composition(value, editions or [], activity, snapshot=snapshot, directions=directions)
     if value.get("previous_edition_reads") is None and "previous_edition_reads" in value:
         raise ValueError("Нужен список прочитанных тел предыдущих выпусков")
     verify_edition_sources(editions or [], snapshot=snapshot, reads=value.get("previous_edition_reads", []))
@@ -519,7 +596,7 @@ def check_composition(value, editions: list[dict] | None, activity: dict | None,
 
 
 def parse_composition(text: str, editions: list[dict] | None = None, activity: dict | None = None,
-                      *, snapshot: Path | None = None) -> dict:
+                      *, snapshot: Path | None = None, directions: list[dict] | None = None) -> dict:
     decoder = json.JSONDecoder()
     for index, character in enumerate(text):
         if character != "{":
@@ -528,7 +605,7 @@ def parse_composition(text: str, editions: list[dict] | None = None, activity: d
             value, _ = decoder.raw_decode(text, index)
         except json.JSONDecodeError:
             continue
-        if check_composition(value, editions, activity, snapshot=snapshot):
+        if check_composition(value, editions, activity, snapshot=snapshot, directions=directions):
             return value
     raise ValueError("product owner did not return the daily standup JSON contract")
 
@@ -536,12 +613,13 @@ def parse_composition(text: str, editions: list[dict] | None = None, activity: d
 def compose_response(text: str, path: Path, attempt_id: str, packet: dict,
                      *, snapshot: Path | None = None) -> dict:
     editions, activity = packet.get("previous_editions"), packet.get("daily_activity")
+    directions = packet.get("directions")
     try:
         receipt = json.loads(text)
     except json.JSONDecodeError:
         receipt = None
     if not isinstance(receipt, dict) or "standup_attempt" not in receipt:
-        return parse_composition(text, editions, activity, snapshot=snapshot)
+        return parse_composition(text, editions, activity, snapshot=snapshot, directions=directions)
     if (receipt.keys() != {"standup_attempt", "sha256"} or receipt["standup_attempt"] != attempt_id
             or not isinstance(receipt["sha256"], str)):
         raise ValueError("Квитанция ответа не принадлежит этой попытке оперативки")
@@ -559,7 +637,7 @@ def compose_response(text: str, path: Path, attempt_id: str, packet: dict,
     if hashlib.sha256(raw).hexdigest() != receipt["sha256"]:
         raise ValueError("SHA256 полного ответа оперативки не совпадает с квитанцией")
     value = json.loads(raw.decode("utf-8"))
-    if not check_composition(value, editions, activity, snapshot=snapshot):
+    if not check_composition(value, editions, activity, snapshot=snapshot, directions=directions):
         raise ValueError("Полный файл ответа не содержит контракт оперативки")
     return value
 
@@ -609,7 +687,8 @@ def compose(packet: dict, local_date: str, *, snapshot: Path | None = None,
             try:
                 data = compose_response(result.stdout or "", path, attempt_id, packet, snapshot=snapshot)
                 check_job_news(data, packet)
-                validate_composition(data, packet.get("previous_editions", []))
+                validate_composition(data, packet.get("previous_editions", []),
+                                     directions=packet.get("directions"))
                 return data
             except standup_activity.SourceUnavailable:
                 # Rewriting the answer cannot restore the verified source bytes.
@@ -635,176 +714,177 @@ def job_news(packet: dict) -> list[str]:
 
 
 def check_job_news(data: dict, packet: dict) -> None:
-    if job_news(packet) and (data["quiet"] or not data["extras"]):
-        raise ValueError("Сбой регулярной работы из required_job_news — обязательная "
-                         "новость Главного; тихий выпуск его скрывает")
+    if job_news(packet) and (data["quiet"] or not data["deviations"]):
+        raise ValueError("Сбой регулярной работы из required_job_news — обязательное "
+                         "отклонение; тихий выпуск его скрывает")
 
 
-def place_products(data: dict, products: list[str]) -> None:
-    """A row without a known product goes under «Прочее»; a rebuild for it
-    would cost half an hour of the time before the deadline."""
-    data["products"] = products
-    for row in data["rows"]:
-        if row.get("product") not in products:
-            row["product"] = OTHER_PRODUCT
+LIST_FIELDS = ("plans", "outcomes", "removed", "questions", "actions", "decided", "deviations",
+               "rows", "directions", "new_directions")
+ORIGIN_PRIORITY = {"owner_request": "asked", "product_breakage": "breakage"}
 
 
-# Preserve sentence punctuation supplied by the composer.
-SENTENCE_END = (".", "!", "?", "…", ":")
+def bounded(text, limit: int) -> None:
+    if not isinstance(text, str) or not text.strip() or len(text) > limit or text != "".join(text.splitlines()):
+        raise ValueError(f"Короткое поле пусто, длиннее {limit} знаков или не в одну строку: {str(text)[:90]}")
 
 
-def ends_sentence(text: str) -> str:
-    """Фраза с одним конечным знаком: своим, если он есть, иначе точкой."""
-    text = text.strip()
-    return text if not text or text.endswith(SENTENCE_END) else text + "."
+def check_progress(progress) -> None:
+    """«N из M» only over a named list of steps; no list, no number."""
+    if progress is None:
+        return
+    if (not isinstance(progress, dict) or type(progress.get("done")) is not int
+            or type(progress.get("total")) is not int or not 0 <= progress["done"] <= progress["total"]
+            or progress["total"] < 1):
+        raise ValueError("«Сколько из скольки» требует целые done ≤ total и total ≥ 1")
+    bounded(progress.get("counts"), 120)
+    bounded(progress.get("source"), 300)
 
 
-STATUS_MARKS = {"получилось": "✓", "частично": "◐", "перенесено": "→"}
+def task_ids(value) -> set[str]:
+    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+        raise ValueError("task_ids — список номеров задач строками")
+    return set(value)
 
 
-COLUMNS = ("Работа", "Из плана", "Сверх плана", "Дальше → результат", "Срок")
+def validate_letter(data: dict, stored_directions: list[dict], activity: dict | None) -> None:
+    """The letter's own structure: directions, priorities, states, decisions and cleanup.
 
-
-UNDATED_MARK = "(время не подтверждено)"
-
-
-def takeaway(result: dict) -> str:
-    """A result whose time no window can confirm is reported once, marked."""
-    return f"{result['takeaway']} {UNDATED_MARK}" if "undated" in result else result["takeaway"]
-
-
-def table_rows(data: dict) -> list[dict]:
-    """Each row's product and five cells: what came of yesterday's plan, what
-    was done beyond it, and what is next."""
-    outcomes = {row["id"]: row for row in data["outcomes"]}
-    results = {result["id"]: result for assessment in data.get("activity_assessments", [])
-               for result in assessment.get("results", [])}
-    rows = []
-    for row in data["rows"]:
-        if "from_plan" in row:
-            # The shadow short variant writes its cells directly.
-            cells = [row["work"], row["from_plan"], row["extra"], row["next"], row["deadline"]]
-            rows.append({"product": row.get("product", OTHER_PRODUCT),
-                         "cells": [cell.strip() or "—" for cell in cells]})
-            continue
-        if "summary" in row:
-            # Saved editions from before the takeaways were rendered directly.
-            planned, extra = [], [row["summary"]]
-        else:
-            matched = set(row.get("outcome_in_results", {}).values())
-            visible = [key for key in row.get("result_ids", []) if "stage_of" not in results[key]]
-            planned = [takeaway(results[key]) for key in visible if key in matched]
-            extra = [takeaway(results[key]) for key in visible if key not in matched]
-            planned += [
-                f"{STATUS_MARKS[outcomes[key]['status']]} {outcomes[key]['detail']}" +
-                (f"; {outcomes[key]['deadline']}; {outcomes[key]['approach']}"
-                 if outcomes[key]['status'] == 'перенесено' else '')
-                for key in row["outcome_ids"] if key not in row.get("outcome_in_results", {})]
-        plans = [data["plans"][index] for index in row["plan_indexes"]]
-        rows.append({"product": row.get("product", OTHER_PRODUCT), "cells": [
-            row["work"], "; ".join(planned) or "—", "; ".join(extra) or "—",
-            "; ".join(f"{p['action']} → {p['result']}" for p in plans) or "—",
-            "; ".join(p["deadline"] for p in plans) or "—"]})
-    return rows
-
-
-def product_groups(data: dict) -> tuple[list[tuple[str, list[list[str]]]], list[str]]:
-    """Rows grouped by product in the product table's order, and the products
-    with nothing to report, which the letter names on one line."""
-    names = list(data.get("products") or [])
-    groups: dict[str, list[list[str]]] = {}
-    for row in table_rows(data):
-        groups.setdefault(row["product"], []).append(row["cells"])
-    order = [name for name in names if name in groups]
-    order += [name for name in groups if name not in names and name != OTHER_PRODUCT]
-    order += [OTHER_PRODUCT] if OTHER_PRODUCT in groups else []
-    return [(name, groups[name]) for name in order], [name for name in names if name not in groups]
-
-
-def removed_rows(data: dict) -> list[str]:
-    return [f"✗ {row.get('label', row['id'])}: {row['detail']}"
-            for row in data["outcomes"] if row["status"] == "снято"] + data["removed"]
-
-
-def validate_compact(data: dict) -> None:
-    def bounded(text, limit):
-        if not isinstance(text, str) or len(text) > limit or text != "".join(text.splitlines()):
-            raise ValueError(f"Короткое поле превышает {limit} знаков или одну строку")
-    if not isinstance(data.get("rows"), list) or "daily_results" in data:
-        raise ValueError("Все итоги и шаги должны быть в единой таблице")
-    if len(data["extras"]) > 3:
-        raise ValueError("Главное: максимум три новости")
-    if type(data.get("waiting_count")) is not int or data["waiting_count"] < 0:
-        raise ValueError("Нужно число ожиданий")
+    Meaning is the model's; this checks only what the letter would otherwise
+    contradict: a direction outside the stored list, a recorded origin read
+    differently, a decided question still shown as waiting for the owner, a
+    deviation pointing at no work, a promise or a step shown twice or never.
+    """
+    for key in LIST_FIELDS:
+        if not isinstance(data.get(key), list):
+            raise ValueError(f"Нужен список {key}")
     if type(data.get("quiet")) is not bool:
         raise ValueError("Нужен признак тихого дня")
-    for key, limit in (("intro", 150), ("headline", 150)):
-        bounded(data.get(key), limit)
+    for key in ("intro", "headline"):
+        if data.get(key) or key == "headline":
+            bounded(data.get(key), 150)
     if data.get("gap"):
         bounded(data["gap"], 300)
-    if not isinstance(data.get("waiting"), list) or len(data["waiting"]) > 5:
-        raise ValueError("Ожидания: максимум пять важных пунктов")
-    for text in data["waiting"]:
-        bounded(text, 300)
-        if not text.strip():
-            raise ValueError("Ожидание требует понятного объяснения")
-    for text in data["extras"] + data["removed"]:
-        bounded(text, 300)
     for question in data["questions"]:
         for key in ("question", "recommendation", "tradeoff"):
-            bounded(question[key], 180)
+            bounded(question.get(key), 300)
+        task_ids(question.get("task_ids", []))
+    decided = set()
+    for row in data["actions"] + data["decided"]:
+        bounded(row.get("text") if isinstance(row, dict) else None, 300)
+    for row in data["decided"]:
+        decided |= task_ids(row.get("task_ids", []))
+    stored = {row["key"]: row["title"] for row in stored_directions}
+    new = {}
+    for row in data["new_directions"]:
+        if (not isinstance(row, dict) or not isinstance(row.get("key"), str)
+                or not product_memory.DIRECTION_KEY.fullmatch(row["key"]) or row["key"] in stored
+                or row["key"] in new):
+            raise ValueError("Новое направление требует новый ключ латиницей через дефис")
+        bounded(row.get("title"), 60)
+        bounded(row.get("basis"), 300)
+        new[row["key"]] = row["title"]
+    known = {**stored, **new}
+    origins = {candidate["id"]: candidate["origin"]["kind"]
+               for candidate in (activity or {}).get("candidates", [])
+               if candidate.get("origin")}
     expected = [row["id"] for row in data["outcomes"] if row["status"] != "снято"]
-    actual, indexes = [], []
-    planned_rows = 0
+    actual, indexes, planned_rows, used = [], [], 0, {}
     for row in data["rows"]:
-        if not isinstance(row, dict) or not isinstance(row.get("outcome_ids"), list) or not isinstance(row.get("plan_indexes"), list):
+        if not isinstance(row, dict) or not isinstance(row.get("outcome_ids"), list) \
+                or not isinstance(row.get("plan_indexes"), list):
             raise ValueError("Строка требует связи с итогами и планом")
         result_ids = row.get("result_ids", [])
         if not isinstance(result_ids, list):
             raise ValueError("Нужен список подтверждённых результатов строки")
         if not (result_ids or row["outcome_ids"] or row["plan_indexes"]):
             raise ValueError("Пустая строка работы")
-        if not isinstance(row.get("work"), str) or not row["work"].strip():
-            raise ValueError("Строка требует название работы")
-        if "summary" in row and (not isinstance(row["summary"], str) or row["summary"].strip() in {"", "—"}):
-            raise ValueError("Нужен краткий итог подтверждённой работы в строке")
-        if not result_ids and any(key in row for key in ("summary", "direction", "task_ids", "outcome_in_results")):
-            raise ValueError("Краткий итог требует подтверждённые результаты строки")
+        if not result_ids and any(key in row for key in ("summary", "thread", "task_ids", "outcome_in_results")):
+            raise ValueError("Связь с задачами требует подтверждённые результаты строки")
+        bounded(row.get("work"), 90)
+        bounded(row.get("line"), 200)
+        if row.get("direction") not in known:
+            raise ValueError(f"Строка относится к направлению вне перечня: {row.get('direction')}")
+        if row.get("priority") not in standup_letter.PRIORITIES:
+            raise ValueError("Приоритет строки: asked, breakage или other")
+        if row.get("state") not in standup_letter.STATES:
+            raise ValueError("Состояние строки: broken, waiting_owner, stalled, in_progress или done")
+        if type(row.get("attention")) is not bool or (row["priority"] != "other" and not row["attention"]):
+            raise ValueError("attention — да или нет; у asked и breakage всегда да")
+        origin = row.get("origin")
+        if (not isinstance(origin, dict) or origin.get("kind") not in standup_letter.ORIGINS
+                or type(origin.get("recorded")) is not bool):
+            raise ValueError("Строка требует происхождение: kind и recorded")
+        bounded(origin.get("basis"), 300)
+        mine = task_ids(row.get("task_ids", []))
+        recorded = {origins[key] for key in mine if key in origins}
+        if recorded:
+            if not origin["recorded"] or origin["kind"] not in recorded:
+                raise ValueError("Происхождение записано в шапке задачи; строка должна взять его оттуда")
+            if origin["kind"] in ORIGIN_PRIORITY and row["priority"] != ORIGIN_PRIORITY[origin["kind"]]:
+                raise ValueError("Записанное происхождение задаёт приоритет строки")
+        elif origin["recorded"]:
+            raise ValueError("Записью считается только поле origin в шапке задачи")
+        if mine & decided and row["state"] == "waiting_owner":
+            raise ValueError("Работа, по которой продакт решил сам, не ждёт владельца")
+        check_progress(row.get("progress"))
+        used.setdefault(row["direction"], []).append(row["state"])
         actual += row["outcome_ids"]
         indexes += row["plan_indexes"]
         planned_rows += bool(row["plan_indexes"])
     if planned_rows > 8:
-        raise ValueError("Таблица: максимум восемь строк с планом")
-    if sorted(actual) != sorted(expected) or any(type(x) is not int for x in indexes) or sorted(indexes) != list(range(len(data["plans"]))):
+        raise ValueError("Максимум восемь строк с планом")
+    if sorted(actual) != sorted(expected) or any(type(x) is not int for x in indexes) \
+            or sorted(indexes) != list(range(len(data["plans"]))):
         raise ValueError("Каждый итог и новый шаг должны быть видимы ровно один раз")
-    for row in table_rows(data):
-        for cell in row["cells"]:
-            bounded(cell, 90)
-    if data["quiet"] and (data["extras"] or data["questions"] or removed_rows(data)
+    for row in data["rows"]:
+        for value in standup_letter.row_facts(data, row):
+            if value:
+                bounded(value, 90)
+    if set(new) - set(used):
+        raise ValueError("Новое направление без работ не заводится")
+    reported = [row.get("key") for row in data["directions"] if isinstance(row, dict)]
+    if sorted(reported) != sorted(used):
+        raise ValueError("Нужна ровно одна запись directions на каждое направление со строками")
+    for row in data["directions"]:
+        if row.get("state") not in standup_letter.STATES:
+            raise ValueError("Состояние направления: broken, waiting_owner, stalled, in_progress или done")
+        if row["state"] not in used[row["key"]]:
+            raise ValueError("Состояние направления берётся из его строк")
+        bounded(row.get("status"), 300)
+        check_progress(row.get("progress"))
+    if len(data["deviations"]) > 3:
+        raise ValueError("Отклонений не больше трёх")
+    for deviation in data["deviations"]:
+        bounded(deviation.get("text") if isinstance(deviation, dict) else None, 400)
+        linked = deviation.get("rows", [])
+        if (not isinstance(linked, list) or len(set(linked)) != len(linked)
+                or any(type(x) is not int or not 0 <= x < len(data["rows"]) for x in linked)):
+            raise ValueError("Отклонение ссылается на строки rows по индексу")
+    cleanup = data.get("cleanup")
+    if not isinstance(cleanup, dict) or set(cleanup) != {"closed", "ask", "contradictions"} \
+            or not all(isinstance(value, list) for value in cleanup.values()):
+        raise ValueError("Уборка бэклога: closed, ask и contradictions")
+    for key, fields in (("closed", ("what", "why")), ("ask", ("what", "question")),
+                        ("contradictions", ("what",))):
+        for row in cleanup[key]:
+            for field in fields:
+                bounded(row.get(field) if isinstance(row, dict) else None, 300)
+    if any(type(row.get("already_recorded")) is not bool for row in cleanup["contradictions"]):
+        raise ValueError("Противоречие требует already_recorded")
+    if data["quiet"] and (data["questions"] or data["actions"] or data["decided"] or data["deviations"]
+                          or standup_letter.removed_rows(data) or any(cleanup.values())
                           or any(x["status"] != "перенесено" for x in data["outcomes"])):
         raise ValueError("Тихий день содержит события")
 
 
-def load_line(data: dict) -> str:
-    return f"Загрузка: следующих шагов {len(data['plans'])} · всего ждут событий {data['waiting_count']}"
-
-
-def quiet_line(data: dict) -> str:
-    return f"Без изменений. В работе {len(data['plans'])}, вопросов нет."
-
-
-def waiting_items(data: dict) -> list[str]:
-    """Old saved editions retain their scalar; new compositions require a list."""
-    value = data['waiting']
-    return ([value] if value else []) if isinstance(value, str) else value
-
-
-def plan_snapshot_line(data: dict) -> str:
-    window = data.get("activity_window")
-    if window and data["plans"]:
-        collected = standup_activity.instant(window["end"]).astimezone(ZoneInfo(window["timezone"]))
-        return f"План и сроки на момент сбора {collected:%d.%m в %H:%M %Z}."
-    return ""
+def place_directions(data: dict, stored: list[dict]) -> None:
+    """Titles for every direction of the letter and the stored ones that did not move."""
+    titles = {row["key"]: row["title"] for row in stored}
+    titles.update({row["key"]: row["title"].strip() for row in data["new_directions"]})
+    moved = {row["direction"] for row in data["rows"]}
+    data["direction_titles"] = titles
+    data["idle_directions"] = [title for key, title in titles.items() if key not in moved]
 
 
 def gap_line(data: dict) -> str:
@@ -823,97 +903,27 @@ def gap_line(data: dict) -> str:
     return line + " Вернётся в следующую оперативку."
 
 
-def unchanged_line(unchanged: list[str]) -> str:
-    return "Без изменений: " + ", ".join(unchanged) + "." if unchanged else ""
+def window_text(data: dict) -> str:
+    window = data.get("activity_window")
+    if not window:
+        return ""
+    zone = ZoneInfo(window["timezone"])
+    start, end = (standup_activity.instant(window[key]).astimezone(zone) for key in ("start", "end"))
+    return f"Сутки: {start:%d.%m %H:%M} — {end:%d.%m %H:%M} {end:%Z}."
 
 
-def render_plain(data: dict) -> str:
-    waiting = waiting_items(data)
-    waits = ["", "Ждём событий"] + [f"- {x}" for x in waiting] if waiting else []
-    if data.get("quiet"):
-        return '\n'.join([quiet_line(data)] + waits)
-    parts = []
-    if data['questions']:
-        parts += ["Нужно от вас"] + [
-            f"{i}. {q['question']} Рекомендую: {q['recommendation']} Цена: {q['tradeoff']}"
-            for i, q in enumerate(data['questions'], 1)] + [""]
-    if gap := gap_line(data):
-        parts += [gap, ""]
-    if data['extras']:
-        parts += ["Главное"] + [f"- {x}" for x in data['extras']] + [""]
-    groups, unchanged = product_groups(data)
-    if groups:
-        parts.append("По продуктам")
-        if snapshot_line := plan_snapshot_line(data):
-            parts.append(snapshot_line)
-        parts.append(" | ".join(COLUMNS))
-        for product, rows in groups:
-            parts += [f"[{product}]"] + [" | ".join(cells) for cells in rows]
-    if unchanged:
-        parts.append(unchanged_line(unchanged))
-    parts += waits
-    if removed_rows(data):
-        parts += ["", "Снято: " + "; ".join(removed_rows(data))]
-    if "waiting_count" in data:
-        parts += ["", load_line(data)]
-    return '\n'.join(parts).strip("\n")
-
-
-def render_html(data: dict) -> str:
-    waiting = waiting_items(data)
-    waits = ('<h2>Ждём событий</h2><ul>' + ''.join(
-        f'<li>{escape(x)}</li>' for x in waiting) + '</ul>') if waiting else ''
-    if data.get("quiet"):
-        content = f"<p>{escape(quiet_line(data))}</p>" + waits
-    else:
-        content = ""
-        if data['questions']:
-            content += '<h2>Нужно от вас</h2><ol>' + ''.join(
-                f"<li>{escape(q['question'])} Рекомендую: {escape(q['recommendation'])} Цена: {escape(q['tradeoff'])}</li>"
-                for q in data['questions']) + '</ol>'
-        if gap := gap_line(data):
-            content += f'<p class=gap>{escape(gap)}</p>'
-        if data['extras']:
-            content += '<h2>Главное</h2><ul>' + ''.join(f'<li>{escape(x)}</li>' for x in data['extras']) + '</ul>'
-        groups, unchanged = product_groups(data)
-        if groups:
-            content += '<h2>По продуктам</h2>'
-            if snapshot_line := plan_snapshot_line(data):
-                content += f'<p>{escape(snapshot_line)}</p>'
-            content += '<table><thead><tr>' + ''.join(
-                f'<th>{x}</th>' for x in COLUMNS) + '</tr></thead><tbody>'
-            for product, rows in groups:
-                content += f'<tr class=product><td colspan={len(COLUMNS)}>{escape(product)}</td></tr>'
-                content += ''.join('<tr>' + ''.join(f'<td>{escape(cell)}</td>' for cell in cells)
-                                   + '</tr>' for cells in rows)
-            content += '</tbody></table>'
-        if unchanged:
-            content += f'<p>{escape(unchanged_line(unchanged))}</p>'
-        content += waits
-        if removed_rows(data):
-            content += '<p>Снято: ' + escape('; '.join(removed_rows(data))) + '</p>'
-        if "waiting_count" in data:
-            content += f"<p class=load>{escape(load_line(data))}</p>"
-    return f"""<!doctype html><html lang=ru><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width, initial-scale=1">
-<style>body{{margin:0;color:#202124;font:16px/1.45 Arial,sans-serif}}
-.card{{max-width:1000px;margin:auto;padding:20px;overflow-wrap:anywhere}}
-h1{{font-size:24px}}h2{{font-size:18px;margin:20px 0 8px}}li{{margin:6px 0}}
-table{{border-collapse:collapse;width:100%;table-layout:fixed;font-size:14px}}
-th,td{{text-align:left;vertical-align:top;border-bottom:1px solid #ddd;padding:8px 5px}}
-th:last-child,td:last-child{{width:12%}}
-tr.product td{{font-weight:bold;background:#f3f4f6;width:auto}}
-.load{{color:#5f6368;font-size:14px}}
-@media(max-width:520px){{.card{{padding:10px}}table{{font-size:13px}}th,td{{padding:6px 3px}}}}
-</style></head><body><main class=card><h1>Оперативка</h1>{content}</main></body></html>"""
-
-
-def raw_message(to: str, subject: str, plain: str, html: str) -> bytes:
+def raw_message(to: str, subject: str, plain: str, html: str,
+                attachment: tuple[str, str] | None = None) -> bytes:
+    """Plain and HTML alternatives, and the day's works as one HTML file attached."""
     message = EmailMessage(policy=policy.default.clone(refold_source="none"))
     message["To"] = to
     message["Subject"] = subject
     message.set_content(plain)
     message.add_alternative(html, subtype="html")
+    if attachment:
+        name, content = attachment
+        message.make_mixed()
+        message.add_attachment(content, subtype="html", charset="utf-8", filename=name)
     return message.as_bytes()
 
 
@@ -944,7 +954,6 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
     event_id = f"daily:{day.isoformat()}"
     if sent_today(moment):
         if not force:
-            maybe_shadow(day)
             if pending:
                 return {**pending, "deferred": True}
             return {"action": "skip", "reason": "daily standup already sent today",
@@ -985,7 +994,7 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
                            until=None if force else min(compose_until, moment + TICK_BUDGET))
             if packet.get("daily_activity") is not None:
                 data["activity_window"] = packet["daily_activity"]["window"]
-            place_products(data, packet.get("products", []))
+            place_directions(data, packet.get("directions") or [])
             labels = {x["id"]: x["product"] for x in
                       (packet["previous_editions"][-1]["plans"] if packet["previous_editions"] else [])}
             for row in data["outcomes"]:
@@ -1009,13 +1018,19 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
             return failure
         return send_held_or_partial(moment, day, event_id, start, failure, carried)
     if packet.get("wake_health"):
-        # Persistent failures are waits, never completed work.
-        data["waiting"].append("Ждём восстановления фоновых проверок.")
+        # Persistent failures are a deviation, never completed work.
+        data["deviations"].append({"text": "Фоновые проверки не проснулись; жду их восстановления.",
+                                   "rows": []})
+    data["gap_line"] = gap_line(data)
+    data["window_text"] = window_text(data)
     plain, html = render_plain(data), render_html(data)
     subject = f"Оперативка {local:%d.%m} — {data['headline']}"
     if data["questions"]:
         subject += f" — вопросы к вам ({len(data['questions'])})"
     edition = {"event_id": event_id, "subject": subject, "plain": plain, "html": html,
+               "attachment": [f"operativka-{day.isoformat()}.html",
+                              standup_letter.render_attachment(data, f"{local:%d.%m.%Y}")],
+               "new_directions": data["new_directions"],
                "daily_edition": {"composition": data, "plans": data["plans"],
                                  "body": plain, "html": html,
                                  "previous_event_id": (packet["previous_editions"][-1]["event_id"]
@@ -1035,12 +1050,20 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
 
 def deliver_edition(moment: datetime, edition: dict) -> dict:
     import thread_tick
+    attachment = edition.get("attachment")
     delivery = thread_tick.deliver(
         "portfolio", "daily", edition["subject"], edition["plain"], moment,
-        raw_message=raw_message(thread_tick.MAIL_TO, edition["subject"], edition["plain"], edition["html"]),
+        raw_message=raw_message(thread_tick.MAIL_TO, edition["subject"], edition["plain"], edition["html"],
+                                tuple(attachment) if attachment else None),
         event_id=edition["event_id"], daily_edition=edition["daily_edition"])
     if delivery.get("action") == "fail":
         return record_failure(moment, "delivery", delivery["reason"])
+    if edition.get("new_directions"):
+        # Kept once the letter that introduced them has gone, so tomorrow groups the same way.
+        try:
+            product_memory.add_directions(edition["new_directions"])
+        except product_memory.ContentError as error:
+            print(f"[daily] новые направления не сохранены: {error}", file=sys.stderr)
     with outbound.Ledger() as ledger:
         thread = ledger.thread("portfolio")
         thread["daily_standup"] = delivery
@@ -1101,8 +1124,13 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
         "вчерашний_план": [{key: row.get(key) for key in ("product", "action", "result", "deadline")}
                             for row in carried],
     }
+    try:
+        if stored := product_memory.directions():
+            facts["направления"] = [row["title"] for row in stored]
+    except product_memory.ContentError as error:
+        print(f"[daily partial] направления не прочитаны: {error}", file=sys.stderr)
     if start:
-        # What the shadow reads without the model: the day's traces, unreconciled.
+        # The day's traces without the model, unreconciled.
         try:
             end = day_bounds(day)[0]
             facts["следы_суток_без_сверки"] = {
@@ -1131,7 +1159,8 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
     delivery = thread_tick.written_letter(
         "portfolio", "daily",
         f"оперативка за {day:%d.%m} к сроку 10:30 собрана не целиком; это выпуск с тем, "
-        "что есть, и строкой о том, чего не хватает, что это меняет и когда продакт вернётся с остальным",
+        "что есть, и строкой о том, чего не хватает, что это меняет и когда продакт вернётся с остальным; "
+        "следы суток — по направлениям, если они даны",
         facts, moment, event_id=event_id, selected_by="daily_partial",
         daily_edition={"composition": composition, "plans": carried,
                        "previous_event_id": editions[-1]["event_id"] if editions else None})
@@ -1144,19 +1173,10 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
 
 
 # ---------------------------------------------------------------------------
-# The shadow short variant (stage 7 of the transition, seven mornings from
-# 22.12.2026). The first tick after the real letter (or the partial edition)
-# composes the same day's window again from cheap sources under the skill
-# `.agents/skills/daily-standup`, in its own tick budget, and keeps it beside
-# the real letter in state/standup-shadow/<date>.json. It is never mailed; the
-# comparison and the decision «repair or replace» read those files.
+# Traces of the day without the model, for the partial edition
 # ---------------------------------------------------------------------------
 
 MAX_COMMITS_PER_REPOSITORY = 200
-
-
-def shadow_path(day: date) -> Path:
-    return outbound.LEDGER.parent / "standup-shadow" / f"{day.isoformat()}.json"
 
 
 def repository_commits(start: datetime, end: datetime) -> list[dict]:
@@ -1222,130 +1242,6 @@ def changed_tasks(start: datetime, end: datetime) -> list[dict]:
     return result
 
 
-def shadow_sources(day: date, start: datetime, end: datetime) -> dict:
-    with outbound.Ledger() as ledger:
-        editions = ledger.thread("portfolio").get("daily_editions", [])
-    yesterday = next((e for e in reversed(editions)
-                      if (edition_day(e) or day) < day), None) or {}
-    return {
-        "window": {"start": start.astimezone(DAY_ZONE).isoformat(),
-                   "end": end.astimezone(DAY_ZONE).isoformat(), "interval": "(start,end]"},
-        "products": product_names(),
-        "previous_letter": yesterday.get("body", ""),
-        "previous_plan": [{key: row.get(key) for key in ("product", "action", "result", "deadline")}
-                          for row in yesterday.get("plans", [])],
-        "commits": repository_commits(start, end),
-        "tasks": changed_tasks(start, end),
-        "service_checks": regular_jobs.collect(end),
-    }
-
-
-def shadow_problems(data: dict, products: list[str]) -> list[str]:
-    """Contract checks for the shadow; recorded for the comparison, never retried."""
-    problems = []
-    for key in ("questions", "extras", "rows", "waiting"):
-        if not isinstance(data.get(key), list):
-            problems.append(f"нет списка {key}")
-            data[key] = []
-    if not isinstance(data.get("headline"), str):
-        problems.append("нет headline")
-        data["headline"] = ""
-    allowed = set(products) | {OTHER_PRODUCT}
-    clean = []
-    for row in data["rows"]:
-        fields = ("product", "work", "from_plan", "extra", "next", "deadline")
-        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in fields):
-            problems.append(f"строка не по форме: {str(row)[:90]}")
-            continue
-        if row["product"] not in allowed:
-            problems.append(f"продукт вне таблицы: {row['product']}")
-        for key in fields[1:]:
-            if len(row[key]) > 90 or "\n" in row[key]:
-                problems.append(f"ячейка длиннее 90 знаков или не в одну строку: {row[key][:90]}")
-        clean.append(row)
-    data["rows"] = clean
-    data["questions"] = [q for q in data["questions"] if isinstance(q, dict) and all(
-        isinstance(q.get(k), str) for k in ("question", "recommendation", "tradeoff"))]
-    data["extras"] = [x for x in data["extras"] if isinstance(x, str)]
-    data["waiting"] = [x for x in data["waiting"] if isinstance(x, str)]
-    if len(data["extras"]) > 3:
-        problems.append("Главное длиннее трёх пунктов")
-    return problems
-
-
-def first_object(text: str) -> dict:
-    decoder = json.JSONDecoder()
-    for index, character in enumerate(text):
-        if character == "{":
-            try:
-                value, _ = decoder.raw_decode(text, index)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(value, dict):
-                return value
-    raise ValueError("в ответе нет объекта JSON")
-
-
-def shadow(day: date) -> dict:
-    """Compose the short variant for `day` and keep it beside the real letter."""
-    cut, _ = day_bounds(day)
-    start = window_start(day, cut)
-    record = {"schema_version": 1, "day": day.isoformat(), "started_at": now().isoformat(),
-              "window": {"start": start.isoformat(), "end": cut.isoformat()}}
-    with outbound.Ledger() as ledger:
-        entry = ledger.thread("portfolio")
-        today = next((e for e in reversed(entry.get("daily_editions", []))
-                      if edition_day(e) == day), None)
-        journal = entry.get("daily_standup") or {}
-    if today:
-        record["main"] = {"event_id": today.get("event_id"), "message_id": today.get("message_id"),
-                          "sent_at": journal.get("sent_at") if journal.get("event_id") == today.get("event_id") else None,
-                          "partial": bool((today.get("composition") or {}).get("partial")),
-                          "body": today.get("body", "")}
-    path = shadow_path(day)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Written first: a run systemd stops stays a record without finished_at
-    # and is not started again every 20 minutes.
-    product_memory._atomic_write(path, (json.dumps(record, ensure_ascii=False) + "\n").encode())
-    try:
-        sources = shadow_sources(day, start, cut)
-        record["sources"] = sources
-        request = (f"Составь короткую оперативку за {day:%d.%m.%Y} по навыку daily-standup: "
-                   f"прочитай {SHADOW_SKILL.relative_to(HOME)} и следуй ему. Источники суток ниже — "
-                   "это всё, других не открывай. Верни только JSON по форме навыка.\n\n"
-                   + json.dumps(sources, ensure_ascii=False, indent=1))
-        started = now()
-        result = subprocess.run(
-            [str(ROUTER), "--entry", "print"], input=startup_context.checked_prompt(request),
-            text=True, capture_output=True, cwd=HOME, env={**os.environ, "IS_SANDBOX": "1"},
-            timeout=SHADOW_TIMEOUT, check=False)
-        record["model_seconds"] = round((now() - started).total_seconds())
-        if result.returncode:
-            import thread_tick
-            raise RuntimeError(thread_tick.engine_failure(result, "daily shadow"))
-        data = first_object(result.stdout or "")
-        record["problems"] = shadow_problems(data, sources["products"])
-        data.update({"products": sources["products"], "outcomes": [], "plans": [],
-                     "removed": [], "quiet": False})
-        record["composition"] = data
-        record["plain"], record["html"] = render_plain(data), render_html(data)
-    except Exception as error:  # the shadow must never disturb the real letter
-        record["error"] = f"{type(error).__name__}: {error}"[:2000]
-        print(f"[daily shadow] {record['error']}", file=sys.stderr)
-    record["finished_at"] = now().isoformat()
-    product_memory._atomic_write(path, (json.dumps(record, ensure_ascii=False, indent=1) + "\n").encode())
-    return record
-
-
-def maybe_shadow(day: date) -> None:
-    if os.environ.get("PRODUCT_OWNER_STANDUP_SHADOW", "1") == "0" or shadow_path(day).exists():
-        return
-    try:
-        shadow(day)
-    except Exception as error:  # noqa: BLE001 — never disturb the real letter
-        print(f"[daily shadow] {type(error).__name__}: {error}", file=sys.stderr)
-
-
 def record_failure(moment: datetime, stage: str, reason: str, *, code: str | None = None) -> dict:
     """Reuse the delivery journal for history and process state for current health."""
     failure = {"action": "fail", "at": moment.isoformat(), "stage": stage,
@@ -1361,13 +1257,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--previous-plan", type=Path, help="Saved product-owned extraction of latest legacy daily")
-    parser.add_argument("--shadow", type=date.fromisoformat, metavar="YYYY-MM-DD",
-                        help="Compose the unsent short variant for that date again and print it")
     args = parser.parse_args()
-    if args.shadow:
-        record = shadow(args.shadow)
-        print(record.get("plain") or record.get("error"))
-        return 0 if "error" not in record else 1
     result = maybe_send(force=args.force, legacy_path=args.previous_plan)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("action") in {"send", "skip"} else 1

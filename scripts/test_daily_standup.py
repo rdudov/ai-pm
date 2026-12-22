@@ -16,17 +16,52 @@ import outbound
 import thread_tick
 
 
-SAMPLE = {
+def letter(value: dict, direction: str = "work") -> dict:
+    """Give a composition the letter's fields: each row in one new direction.
+
+    Rows keep their reconciliation links; a row's background thread (the
+    former `direction`) moves to `thread`. Owner-facing fields get neutral
+    values a test can override.
+    """
+    value = dict(value)
+    value.pop("waiting", None)
+    value.pop("waiting_count", None)
+    value["deviations"] = [{"text": x, "rows": []} for x in value.pop("extras", [])] + value.get("deviations", [])
+    value.setdefault("removed", [])
+    value["questions"] = [{"task_ids": [], **q} for q in value.get("questions", [])]
+    for key in ("actions", "decided"):
+        value.setdefault(key, [])
+    value.setdefault("cleanup", {"closed": [], "ask": [], "contradictions": []})
+    rows = []
+    for row in value.get("rows", []):
+        row = dict(row)
+        if "direction" in row and "thread" not in row:
+            row["thread"] = row.pop("direction")
+        row["direction"] = direction
+        row.setdefault("priority", "other")
+        row.setdefault("origin", {"kind": "unknown", "recorded": False, "basis": "не записано"})
+        row.setdefault("state", "in_progress")
+        row.setdefault("attention", False)
+        row.setdefault("line", row["work"])
+        rows.append(row)
+    value["rows"] = rows
+    if "new_directions" not in value:
+        value["new_directions"] = [{"key": direction, "title": "Работа", "basis": "тест"}] if rows else []
+    if "directions" not in value:
+        value["directions"] = [{"key": direction, "state": rows[0]["state"], "status": "Идёт работа."}] if rows else []
+    return value
+
+
+SAMPLE = letter({
     "headline": "Работа продолжается", "quiet": False, "waiting_count": 1,
     "rows": [{"work": "Companion", "outcome_ids": [], "plan_indexes": [0]}],
     "intro": "Доброе утро. Продолжаю прежний план.", "outcomes": [],
     "plans": [{"product": "Companion", "action": "Закончить выравнивание.",
                "result": "Один понятный отчёт.", "deadline": "Сегодня к 12:00 МСК"}],
     "extras": ["Получено дополнительное заключение."], "removed": [],
-    "waiting": ["Ждём заключение по отчёту, чтобы передать владельцу окончательный результат."],
     "questions": [{"question": "Удалять архив?", "recommendation": "Сохранить копию.",
                    "tradeoff": "Место против обратимости."}],
-}
+})
 
 
 class DailyStandupRendering(unittest.TestCase):
@@ -48,12 +83,15 @@ class DailyStandupRendering(unittest.TestCase):
         self.assertIn('if args.thread == "process" and not args.dry_run:', daily_block)
         self.assertIn('[str(CLAUDE_PRODUCT_OWNER), "--entry", "print"]', source)
 
-    def test_one_source_makes_plain_and_real_html_table(self):
-        plain = daily.render_plain(SAMPLE)
-        html = daily.render_html(SAMPLE)
-        self.assertIn("Companion", plain)
-        self.assertEqual(html.count("<h2>"), 4)
+    def test_one_source_makes_plain_and_html_by_direction(self):
+        value = letter({**SAMPLE, "rows": [{**SAMPLE["rows"][0], "attention": True}]})
+        plain = daily.render_plain(value)
+        html = daily.render_html(value)
+        self.assertIn("Работа — идёт. За сутки: идёт 1.", plain)
+        self.assertIn("· Companion [идёт]", plain)
+        self.assertEqual(html.count("<h2>"), 3)
         self.assertIn("Companion", html)
+        self.assertNotIn("<table", html)
         self.assertNotIn("ПОВОД:", plain + html)
         self.assertNotIn("ВОПРОС:", plain + html)
         self.assertNotIn("мешает: нет", plain)
@@ -74,7 +112,7 @@ class DailyStandupRendering(unittest.TestCase):
     def test_mobile_scale_is_explicit_and_headings_are_bounded(self):
         html = daily.render_html(SAMPLE)
         self.assertIn('name=viewport content="width=device-width, initial-scale=1"', html)
-        self.assertIn("h1{font-size:24px", html)
+        self.assertIn("h1{font-size:22px", html)
         self.assertIn("@media(max-width:520px)", html)
         self.assertIn("overflow-wrap:anywhere", html)
 
@@ -85,6 +123,49 @@ class DailyStandupRendering(unittest.TestCase):
                  if part.get_content_type() in {"text/plain", "text/html"}}
         self.assertEqual(parts["text/plain"].strip(), "plain")
         self.assertIn("<b>html</b>", parts["text/html"])
+
+    def test_raw_message_attaches_the_works_of_the_day_as_one_html_file(self):
+        raw = daily.raw_message("user@example.test", "Оперативка", "plain", "<b>html</b>",
+                                ("operativka-2026-12-22.html", "<p>Все работы — Макс</p>"))
+        parsed = BytesParser(policy=policy.default).parsebytes(raw)
+        self.assertEqual(parsed.get_body(preferencelist=("plain",)).get_content().strip(), "plain")
+        [attachment] = [part for part in parsed.walk() if part.get_filename()]
+        self.assertEqual(attachment.get_filename(), "operativka-2026-12-22.html")
+        self.assertEqual(attachment.get_content_type(), "text/html")
+        self.assertIn("Все работы — Макс", attachment.get_content())
+
+    def test_backlog_packet_shows_the_window_changes_and_earlier_questions(self):
+        with tempfile.TemporaryDirectory() as home:
+            backlog = Path(home) / "backlog"
+            backlog.mkdir()
+            git = ["git", "-C", str(backlog), "-c", "user.name=t", "-c", "user.email=t@example.test"]
+            subprocess.run(git[:3] + ["init", "-q"], check=True)
+            (backlog / "max.md").write_text("# Бэклог: max\n## В очереди\n- сверка маржи\n")
+            subprocess.run(git + ["add", "."], check=True)
+            subprocess.run(git + ["commit", "-q", "-m", "Backlog max: first"], check=True)
+            with outbound.Ledger() as ledger:
+                ledger.thread("portfolio")["daily_editions"] = [{"event_id": "daily:2026-12-21", "composition": {
+                    "cleanup": {"ask": [{"what": "Музыка", "question": "Снять с очереди?"}]}}}]
+            with mock.patch.dict(daily.os.environ, {"PRODUCT_OWNER_BACKLOG_DIR": str(backlog)}):
+                packet = daily.backlog_packet(datetime(2000, 1, 1, tzinfo=timezone.utc),
+                                              datetime(2099, 1, 1, tzinfo=timezone.utc))
+        self.assertEqual(packet["files"], ["max.md"])
+        self.assertIn("Backlog max: first", packet["changes"])
+        self.assertIn("+- сверка маржи", packet["changes"])
+        self.assertEqual(packet["asked_before"], [{"edition": "daily:2026-12-21", "what": "Музыка",
+                                                   "question": "Снять с очереди?"}])
+
+    def test_new_directions_are_stored_only_once_the_letter_has_gone(self):
+        edition = {"event_id": "daily:2026-12-22", "subject": "s", "plain": "p", "html": "h",
+                   "new_directions": [{"key": "robot", "title": "Робот", "basis": "серия"}],
+                   "daily_edition": {}}
+        for action, stored in (("fail", False), ("send", True)):
+            with self.subTest(action=action), \
+                    mock.patch.object(thread_tick, "MAIL_TO", "user@example.test"), \
+                    mock.patch.object(thread_tick, "deliver", return_value={"action": action, "reason": "x"}), \
+                    mock.patch.object(daily.product_memory, "add_directions") as add:
+                daily.deliver_edition(datetime(2026, 12, 22, 7, tzinfo=timezone.utc), edition)
+            self.assertEqual(add.called, stored)
 
     def test_parser_ignores_router_notice_before_json(self):
         parsed = daily.parse_composition("route notice\n" + __import__("json").dumps(SAMPLE))
@@ -177,11 +258,11 @@ class DailyStandupRendering(unittest.TestCase):
             plain = deliver.call_args.args[3]
             self.assertIn(reason, str(compose.call_args.args[0]["wake_health"]))
             self.assertNotIn(reason, plain)
-            self.assertIn("Ждём восстановления фоновых проверок", plain)
+            self.assertIn("Фоновые проверки не проснулись", plain.split("Отклонения")[1])
             message = BytesParser(policy=policy.default).parsebytes(deliver.call_args.kwargs["raw_message"])
             html = message.get_body(preferencelist=("html",)).get_content()
             self.assertNotIn(reason, html)
-            self.assertIn("Ждём восстановления фоновых проверок", html)
+            self.assertIn("Фоновые проверки не проснулись", html)
             self.assertEqual(deliver.call_args.args[1], "daily")
 
     def test_forced_refusals_mail_nothing_and_keep_no_edition(self):
@@ -223,7 +304,7 @@ class DailyStandupRendering(unittest.TestCase):
                             ledger.data, "daily:2026-11-15:refusal"))
                         self.assertEqual(entry["daily_standup"]["action"], "fail")
 
-    def test_persistent_unsafe_health_is_waiting_never_completed_work(self):
+    def test_persistent_unsafe_health_is_a_deviation_never_completed_work(self):
         import copy
         health = [{"product": "Demo", "blocker": "Пока не проверено соединение."}]
         for refusal in (False,):
@@ -240,18 +321,20 @@ class DailyStandupRendering(unittest.TestCase):
                 for day in (15, 16):
                     daily.maybe_send(datetime(2026, 11, day, 10, tzinfo=timezone.utc), force=True)
                     plain = deliver.call_args.args[3]
-                    extras = plain.split("Главное")[1].split("По продуктам")[0] if "Главное" in plain else ""
-                    self.assertNotIn("фонов", extras)
-                    self.assertIn("фонов", plain.split("Ждём событий")[1])
+                    self.assertNotIn("фонов", plain.split("Отклонения")[0])
+                    self.assertIn("Фоновые проверки не проснулись", plain.split("Отклонения")[1])
 
     def test_quiet_delivery_keeps_wake_health_in_both_mime_alternatives(self):
         import copy
-        warning = "Ждём восстановления фоновых проверок."
+        warning = "Фоновые проверки не проснулись; жду их восстановления."
         for unhealthy in (False, True):
             for waiting in ([], ["Ответ <партнёра> нужен для завершения отчёта."]):
                 with self.subTest(unhealthy=unhealthy, waiting=waiting):
                     value = copy.deepcopy(SAMPLE)
-                    value.update(quiet=True, questions=[], extras=[], waiting=copy.deepcopy(waiting))
+                    value.update(quiet=True, questions=[], deviations=[])
+                    if waiting:
+                        value["rows"][0].update(state="stalled", line=waiting[0])
+                        value["directions"][0]["state"] = "stalled"
                     value['plans'][0].pop('id', None)
                     previous = [{'event_id': 'daily:2026-11-15', 'body': 'Предыдущий выпуск.',
                                  'plans': [{'id': 'old', **value['plans'][0]}]}]
@@ -277,12 +360,14 @@ class DailyStandupRendering(unittest.TestCase):
                     for body in (plain, html):
                         self.assertIn("Без изменений. В работе 1, вопросов нет.", body)
                         self.assertEqual(body.count(warning), int(unhealthy))
+                    # A quiet day names no work in the letter; the wait stays in the attachment.
+                    attachment = next(part for part in message.walk()
+                                      if part.get_filename()).get_content()
                     if waiting:
-                        self.assertIn(waiting[0], plain)
-                        self.assertIn("Ответ &lt;партнёра&gt; нужен для завершения отчёта.", html)
-                    if not unhealthy and not waiting:
+                        self.assertNotIn(waiting[0], plain)
+                        self.assertIn("Ответ &lt;партнёра&gt; нужен для завершения отчёта.", attachment)
+                    if not unhealthy:
                         self.assertEqual(plain, "Без изменений. В работе 1, вопросов нет.")
-                        self.assertNotIn("Ждём событий", html)
                     self.assertNotIn("<table", html)
 
     def test_failed_daily_engine_keeps_streams_in_journal_only(self):
@@ -472,7 +557,6 @@ class PlanContinuity(unittest.TestCase):
         import json
         from datetime import timedelta
         legacy = self.copy(SAMPLE)
-        legacy['waiting'] = 'Архив; внешний ответ.'
         legacy['plans'][0]['id'] = 'legacy-plan'
         old = {'composition': legacy, 'plans': legacy['plans'],
                'body': daily.render_plain(legacy), 'html': daily.render_html(legacy),
@@ -482,14 +566,13 @@ class PlanContinuity(unittest.TestCase):
         self.assertEqual(delivered['action'], 'send')
         original = self.edition()[-1]
         new = self.compose({'previous_editions': [original]}, '2026-11-16')
-        new['waiting_count'] = 8
-        new['waiting'] = ['Отчёт: ждём ответ партнёра, чтобы завершить выводы.',
-                          'Архив: ждём новые котировки для обновления недельного отчёта.']
+        new['deviations'] = [{'text': 'Отчёт: ждём ответ партнёра, чтобы завершить выводы.', 'rows': []},
+                             {'text': 'Архив: ждём новые котировки для обновления недельного отчёта.', 'rows': []}]
         def compose_with_sources(*args, input, **kwargs):
             context, = json.loads(input.split('Источник:\n', 1)[1])['previous_editions']
             new['previous_edition_reads'] = [
-                {'source': context['body_source']['source'], 'quote': 'По продуктам'},
-                {'source': context['html_source']['source'], 'quote': '<h2>По продуктам</h2>'},
+                {'source': context['body_source']['source'], 'quote': 'По направлениям'},
+                {'source': context['html_source']['source'], 'quote': '<h2>По направлениям</h2>'},
             ]
             return subprocess.CompletedProcess([], 0, json.dumps(new), '')
 
@@ -516,19 +599,20 @@ class PlanContinuity(unittest.TestCase):
         message = BytesParser(policy=policy.default).parsebytes(self.mail.call_args.kwargs['raw_message'])
         for kind in ('plain', 'html'):
             body = message.get_body(preferencelist=(kind,)).get_content()
-            for item in new['waiting']:
-                self.assertIn(item, body)
+            for item in new['deviations']:
+                self.assertIn(item['text'], body)
         self.assertEqual(daily.previous_editions(), editions)
 
     def test_empty_sections_waiting_questions_and_escaping(self):
-        value = {**self.copy(SAMPLE), 'plans': [], 'outcomes': [], 'extras': [], 'removed': [], 'waiting': [], 'rows': []}
+        value = {**self.copy(SAMPLE), 'plans': [], 'outcomes': [], 'deviations': [], 'removed': [],
+                 'rows': [], 'directions': [], 'new_directions': []}
         self.assertEqual(daily.render_html(value).count('<h2>'), 1)
         self.assertNotIn('Нет.', daily.render_plain(value))
         for key in ('recommendation', 'tradeoff'):
             broken = self.copy(value); broken['questions'][0][key] = ''
             with self.assertRaises(ValueError):
                 daily.parse_composition(__import__('json').dumps(broken))
-        value['waiting'] = ['<Все внешние события>']
+        value['deviations'] = [{'text': '<Все внешние события>', 'rows': []}]
         self.assertIn('&lt;Все внешние события&gt;', daily.render_html(value))
 
 

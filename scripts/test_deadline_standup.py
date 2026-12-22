@@ -147,34 +147,6 @@ def test_model_silence_on_the_partial_edition_sends_one_notice_a_day(home):
     assert not daily.sent_today(CUT + timedelta(hours=3))
 
 
-def test_table_groups_rows_by_product_and_names_the_unchanged_on_one_line():
-    data = {"quiet": False, "waiting_count": 0, "plans": [
-                {"product": "x", "action": "Выпустить", "result": "Сборка", "deadline": "23.12"}],
-            "outcomes": [{"id": "p", "status": "получилось", "detail": "Стопы работают"}],
-            "rows": [{"product": "max", "work": "Оплата", "outcome_ids": [], "plan_indexes": [0]},
-                     {"product": "trading-robot", "work": "Стопы", "outcome_ids": ["p"],
-                      "plan_indexes": []}],
-            "products": ["trading-robot", "max", "companion-b", "chat-bot"],
-            "questions": [{"question": "Удалить архив?", "recommendation": "Оставить.",
-                           "tradeoff": "Место."}],
-            "extras": [], "removed": [], "waiting": []}
-    plain = daily.render_plain(data)
-    lines = plain.splitlines()
-    assert lines[0] == "Нужно от вас"  # the owner's decisions come first
-    assert lines.index("[trading-robot]") < lines.index("[max]")
-    assert "Стопы | ✓ Стопы работают | — | — | —" in lines
-    assert "Оплата | — | — | Выпустить → Сборка | 23.12" in lines
-    assert "Без изменений: companion-b, chat-bot." in lines
-    html = daily.render_html(data)
-    assert "<td colspan=5>max</td>" in html and "Без изменений: companion-b, chat-bot." in html
-
-
-def test_unknown_product_is_placed_under_other_without_a_rebuild():
-    data = {"rows": [{"product": "робот"}, {"product": "max"}, {}]}
-    daily.place_products(data, ["max"])
-    assert [row["product"] for row in data["rows"]] == ["Прочее", "max", "Прочее"]
-
-
 def test_model_calls_end_within_the_tick_systemd_allows(home):
     seen = {}
 
@@ -202,42 +174,6 @@ def test_partial_edition_waits_for_the_next_tick_when_this_one_is_spent(home):
         result = quiet(lambda: daily.maybe_send(moment))
     assert result["action"] == "fail"
     model.assert_not_called()
-
-
-def test_shadow_is_kept_beside_the_real_letter_and_never_mailed(home, monkeypatch):
-    monkeypatch.setenv("PRODUCT_OWNER_STANDUP_SHADOW", "1")
-    with outbound.Ledger() as ledger:
-        outbound.remember_delivery(
-            ledger.thread("portfolio"), event_id="daily:2026-12-22", subject="Оперативка 22.12",
-            body="Настоящее письмо", kind="daily", now=CUT, message_id="gmail-22",
-            daily_edition={"composition": {}, "plans": [], "body": "Настоящее письмо"})
-    sources = {"products": ["max"], "previous_letter": "Вчерашнее письмо", "commits": [], "tasks": []}
-    answer = {"headline": "Оплата", "questions": [], "extras": [], "waiting": [], "gap": "",
-              "rows": [{"product": "max", "work": "Оплата", "from_plan": "✓ Ссылка выдаётся",
-                        "extra": "", "next": "Выпуск → в сторе", "deadline": "23.12"}]}
-    with mock.patch.object(daily, "shadow_sources", return_value=sources) as read, \
-            mock.patch.object(daily.subprocess, "run", return_value=subprocess.CompletedProcess(
-                [], 0, "```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```", "")), \
-            mock.patch.object(tick, "send_mail") as mail:
-        daily.maybe_shadow(DAY)
-        daily.maybe_shadow(DAY)  # once a day
-    assert read.call_count == 1
-    assert read.call_args.args == (DAY, PREVIOUS_END, CUT)
-    mail.assert_not_called()
-    record = json.loads(daily.shadow_path(DAY).read_text())
-    assert record["main"]["body"] == "Настоящее письмо" and record["main"]["message_id"] == "gmail-22"
-    assert record["window"] == {"start": PREVIOUS_END.isoformat(), "end": CUT.isoformat()}
-    assert record["problems"] == []
-    assert "Оплата | ✓ Ссылка выдаётся | — | Выпуск → в сторе | 23.12" in record["plain"]
-    assert "Загрузка" not in record["plain"]
-
-
-def test_shadow_failure_is_recorded_and_does_not_raise(home, monkeypatch):
-    monkeypatch.setenv("PRODUCT_OWNER_STANDUP_SHADOW", "1")
-    with mock.patch.object(daily, "shadow_sources", side_effect=OSError("ssh down")):
-        quiet(lambda: daily.maybe_shadow(DAY))
-    record = json.loads(daily.shadow_path(DAY).read_text())
-    assert record["error"] == "OSError: ssh down"
 
 
 @pytest.mark.parametrize("health", [OSError("unreadable"), [{"product": "Demo", "blocker": "Вход велик."}]])
@@ -281,21 +217,25 @@ def test_unreconciled_work_returns_in_the_next_edition_with_its_window(home):
 
 def test_gap_line_follows_the_owner_questions():
     data = {"questions": [{"question": "Выбрать?", "recommendation": "Да.", "tradeoff": "Час."}],
-            "extras": ["Новость"], "rows": [], "plans": [], "outcomes": [], "removed": [],
-            "waiting": [], "waiting_count": 0, "quiet": False,
+            "actions": [], "decided": [], "deviations": [{"text": "Новость", "rows": []}],
+            "rows": [], "directions": [], "new_directions": [], "plans": [], "outcomes": [], "removed": [],
+            "cleanup": {"closed": [], "ask": [], "contradictions": []}, "quiet": False,
             "gap": "Не подтверждена доставка письма по одной работе."}
+    data["gap_line"] = daily.gap_line(data)
     plain = daily.render_plain(data).splitlines()
-    assert plain[3].startswith("Не сверено: Не подтверждена доставка")
-    assert plain[3].endswith("Вернётся в следующую оперативку.")
-    assert plain[5] == "Главное"
+    assert plain[2].startswith("Не сверено: Не подтверждена доставка")
+    assert plain[2].endswith("Вернётся в следующую оперативку.")
+    assert plain[4] == "Отклонения"
     assert "class=gap" in daily.render_html(data)
 
 
 def composed(gap: bool) -> dict:
     """A composition that passed validation, with or without a temporary gap."""
-    data = {"intro": "", "headline": "Стопы", "questions": [], "extras": ["Стопы проверены"],
-            "rows": [], "plans": [], "outcomes": [], "removed": [], "waiting": [],
-            "waiting_count": 0, "quiet": False, "gap": "", "activity_assessments": []}
+    data = {"intro": "", "headline": "Стопы", "questions": [], "actions": [], "decided": [],
+            "deviations": [{"text": "Стопы проверены", "rows": []}],
+            "rows": [], "directions": [], "new_directions": [], "plans": [], "outcomes": [], "removed": [],
+            "cleanup": {"closed": [], "ask": [], "contradictions": []},
+            "quiet": False, "gap": "", "activity_assessments": []}
     if gap:
         data.update(gap="Не дочитан отчёт одной работы.", insufficient=["7"])
     return data
@@ -304,7 +244,7 @@ def composed(gap: bool) -> dict:
 def composing(data):
     def compose(packet, local_date, **options):
         return json.loads(json.dumps(data))
-    packet = {"previous_editions": [], "daily_activity": None, "products": [], "wake_health": []}
+    packet = {"previous_editions": [], "daily_activity": None, "directions": [], "wake_health": []}
     return (mock.patch.object(daily, "source_packet", return_value=packet),
             mock.patch.object(daily, "edition_context",
                               return_value=[{"event_id": "daily:2026-12-21", "plans": []}]),
@@ -362,7 +302,8 @@ def test_carried_work_with_a_silent_source_retries_then_goes_as_a_named_gap(home
     first = (CUT - timedelta(hours=45)).isoformat()  # 20.12 11:00 МСК
     data = composed(gap=True)
     data.update(gap="Отчёт одной работы снова не дочитан, она перенесена повторно.",
-                carried={"7": first}, extras=["Стопы проверены", "Сборка обновлена"])
+                carried={"7": first}, deviations=[{"text": "Стопы проверены", "rows": []},
+                                                  {"text": "Сборка обновлена", "rows": []}])
     with contextlib.ExitStack() as stack:
         for patch in composing(data):
             stack.enter_context(patch)
@@ -397,14 +338,14 @@ def test_held_edition_goes_at_the_deadline_instead_of_a_partial_one(home):
     assert "Не сверено" in mail.call_args.args[1]
 
 
-def test_undated_result_is_marked_in_the_table():
+def test_undated_result_is_marked_in_the_attachment():
     data = {"outcomes": [], "plans": [], "activity_assessments": [{"results": [
         {"id": "1/1", "takeaway": "Письмо Саше ушло", "undated": "нет даты Gmail"},
         {"id": "2/1", "takeaway": "Стопы проверены", "at": "2026-12-22T07:00:00+03:00"}]}],
         "rows": [{"product": "max", "work": "Почта", "outcome_ids": [], "plan_indexes": [],
                   "result_ids": ["1/1", "2/1"]}]}
-    [row] = daily.table_rows(data)
-    assert row["cells"][2] == "Письмо Саше ушло (время не подтверждено); Стопы проверены"
+    [row] = data["rows"]
+    assert daily.standup_letter.row_facts(data, row)[1] == "Письмо Саше ушло (время не подтверждено); Стопы проверены"
 
 
 def test_partial_edition_carries_the_day_traces_without_the_model(home):

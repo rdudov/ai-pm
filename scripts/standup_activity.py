@@ -360,6 +360,37 @@ def assessment_units(inventory: dict) -> dict:
     return result
 
 
+ORIGIN_FIELDS = ("origin", "origin_ref")
+
+
+def recorded_origin(path: Path) -> dict | None:
+    """Where the task came from, as its creator recorded it in the header.
+
+    `tasks_index.py add --origin` writes both fields JSON-quoted. Tasks created
+    before the field existed have none; the standup then infers the origin from
+    the task's verbatim inputs and says the record is missing.
+    """
+    try:
+        with path.open(encoding="utf-8") as handle:
+            if handle.readline().strip() != "---":
+                return None
+            fields = {}
+            for line in handle:
+                if line.strip() == "---":
+                    break
+                key, _, value = line.partition(":")
+                if key in ORIGIN_FIELDS:
+                    try:
+                        fields[key] = json.loads(value.strip())
+                    except ValueError:
+                        fields[key] = value.strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not isinstance(fields.get("origin"), str) or not fields["origin"]:
+        return None
+    return {"kind": fields["origin"], "ref": str(fields.get("origin_ref") or "")}
+
+
 def compact_sources(inventory: dict) -> None:
     """Lossless shared source identities, using the existing directory manifest."""
     refs, ids = {}, {}
@@ -636,16 +667,18 @@ def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | N
         events, position = window_facts(directory, since, end, positions.get(str(directory), {}))
         if since == start:
             positions[str(directory)] = position
+        origin = recorded_origin(directory / "task.md")
         candidates.append({"id": key, "title": task["title"], "projects": task.get("projects", []),
+                           **({"origin": origin} if origin else {}),
                            "sources": list(originals.values()), "events": events,
                            "product_records": manual_record_manifest(product_records),
                            "observations": units,
                            **({"window_start": since.isoformat()} if since < start else {})})
     result = {"window": {"start": start.isoformat(), "end": end.isoformat(),
                          "timezone": zone, "interval": "(start,end]"},
-              "directions": {name: {field: value.get(field, []) for field in
-                                    ("title", "projects", "products")}
-                             for name, value in config.items()},
+              "threads": {name: {field: value.get(field, []) for field in
+                                 ("title", "projects", "products")}
+                          for name, value in config.items()},
               "catalogue_count": len(tasks), "candidates": candidates}
     compact_sources(result)
     startup_context.require_size(startup_context.render(result),
@@ -852,7 +885,7 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
         identities = row.get("result_ids", [])
         if not identities:
             continue
-        if row.get("direction") not in inventory["directions"]:
+        if row.get("thread") not in inventory["threads"]:
             raise ValueError("Итог относится к исключённому или чужому направлению")
         if not isinstance(row.get("task_ids"), list) or not row["task_ids"]:
             raise ValueError("Итог суток требует подтверждённые работы")

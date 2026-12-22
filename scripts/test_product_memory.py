@@ -308,3 +308,22 @@ def test_a_clean_fresh_migration_exits_zero_through_the_real_entrypoint(
 
     assert status == 0
     assert "перенос полон" in capsys.readouterr().out
+
+
+def test_directions_are_appended_never_renamed_and_old_bytes_are_kept(store: Path):
+    assert memory.directions(store) == []
+    first = memory.add_directions([{"key": "robot", "title": "Торговый робот"}], store)
+    assert [row["key"] for row in first] == ["robot"]
+    raw = memory.directions_path(store).read_bytes()
+    second = memory.add_directions([{"key": "robot", "title": "Робот на бирже"},
+                                    {"key": "app", "title": "Приложение"}], store)
+    assert [(row["key"], row["title"]) for row in second] == [("robot", "Торговый робот"), ("app", "Приложение")]
+    archived = store / "history" / "directions" / f"directions-{hashlib.sha256(raw).hexdigest()}.json"
+    assert archived.read_bytes() == raw
+    assert memory.add_directions([{"key": "app", "title": "Другое"}], store) == second
+    for bad in ({"key": "Robot X", "title": "x"}, {"key": "lab", "title": "торговый робот"}):
+        with pytest.raises(memory.ContentError):
+            memory.add_directions([bad], store)
+    assert memory.directions(store) == second
+    memory.directions_path(store).write_text('{"directions": [{"key": "a", "title": ""}]}')
+    assert any("направления" in problem for problem in memory.check(store))

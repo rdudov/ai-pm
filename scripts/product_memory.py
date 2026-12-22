@@ -723,6 +723,74 @@ def publish_plan(plan: dict, base: Path | None = None,
     return path
 
 
+# ---------------------------------------------------------------------------
+# Directions: the stable list the morning standup groups work by
+# ---------------------------------------------------------------------------
+
+# One small record of its own. The plan revision would be the natural home, but
+# the plan is written to its 6000-character limit every time, so a list kept
+# inside it would be squeezed out by the next revision the model writes.
+DIRECTIONS = "directions.json"
+DIRECTION_KEY = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+MAX_DIRECTIONS_CHARS = 4_000
+
+
+def directions_path(base: Path | None = None) -> Path:
+    return (base or ROOT) / DIRECTIONS
+
+
+def _checked_directions(rows) -> list[dict]:
+    if not isinstance(rows, list):
+        raise ContentError("направления: нужен список")
+    keys, titles = set(), set()
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) - {"key", "title", "since"}
+                or not isinstance(row.get("key"), str) or not DIRECTION_KEY.fullmatch(row["key"])
+                or not isinstance(row.get("title"), str) or not row["title"].strip()
+                or len(row["title"]) > 60 or "\n" in row["title"]):
+            raise ContentError("направления: запись требует key латиницей через дефис и title до 60 знаков")
+        title = row["title"].strip().casefold()
+        if row["key"] in keys or title in titles:
+            raise ContentError(f"направления: повтор {row['key']} / {row['title']}")
+        keys.add(row["key"])
+        titles.add(title)
+    return rows
+
+
+def directions(base: Path | None = None) -> list[dict]:
+    """The stored directions in their order; an empty list before the first one."""
+    path = directions_path(base)
+    if not path.exists():
+        return []
+    try:
+        return _checked_directions(json.loads(path.read_text(encoding="utf-8")).get("directions"))
+    except (OSError, ValueError, AttributeError) as error:
+        raise ContentError(f"направления не читаются: {error}") from error
+
+
+def add_directions(entries: list[dict], base: Path | None = None) -> list[dict]:
+    """Append new directions; keys already stored are left exactly as they are.
+
+    A direction is never renamed or dropped here: the list is what keeps the
+    standup's grouping the same from one morning to the next.
+    """
+    base = base or ROOT
+    path = directions_path(base)
+    with _Lock(base):
+        current = directions(base)
+        known = {row["key"] for row in current}
+        added = [{"key": row["key"], "title": row["title"].strip(), "since": now()}
+                 for row in entries if row["key"] not in known]
+        if not added:
+            return current
+        result = _checked_directions(current + added)
+        payload = json.dumps({"directions": result}, ensure_ascii=False, indent=1) + "\n"
+        require_current_size(payload, MAX_DIRECTIONS_CHARS, "directions")
+        archive_current(path, base / "history" / "directions")
+        _atomic_write(path, payload.encode("utf-8"))
+    return result
+
+
 def plan_text(plan: dict | None) -> str:
     """The plan as the user and the model both read it: plain lines, no markup."""
     if plan is None:
@@ -802,6 +870,10 @@ def check(base: Path | None = None) -> list[str]:
         text = (revisions_dir(base) / f"{numbers[-1]:06d}.json").read_text()
         if len(text) > MAX_PLAN_CHARS:
             problems.append(f"текущий план: {len(text)} символов > {MAX_PLAN_CHARS}")
+    try:
+        directions(base)
+    except ContentError as error:
+        problems.append(str(error))
     for path in (base / "goals").glob("*.json"):
         if len(path.read_text()) > MAX_GOAL_CHARS:
             problems.append(f"цель {path.stem}: больше {MAX_GOAL_CHARS} символов")
