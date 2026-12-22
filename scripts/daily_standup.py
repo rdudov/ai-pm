@@ -47,7 +47,10 @@ MIN_COMPOSE = timedelta(minutes=10)
 # product-thread@.service; 16.12.2026 lost a whole attempt that way). The
 # standup's model calls end within this budget; the next tick, 20 minutes
 # later, retries, and the partial edition still fits in the tick that writes it.
-TICK_BUDGET = timedelta(seconds=1500)
+# Measured on 22.12.2026: sources took 1.4 minutes before the model, the letter
+# and the rest of the tick 17 s after it; the letter by direction needs 20-23
+# minutes of model time, so 200 s stay free below the systemd limit.
+TICK_BUDGET = timedelta(seconds=1700)
 # product-thread@.timer starts a tick every 20 minutes.
 TICK_INTERVAL = timedelta(minutes=20)
 TICK_LIMIT = timedelta(seconds=1840)
