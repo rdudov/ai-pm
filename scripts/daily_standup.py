@@ -58,6 +58,11 @@ MAX_COMPOSITION_BYTES = 16 * 1024 * 1024
 MAX_BACKLOG_CHANGES = 30_000
 # Questions of earlier editions the backlog cleanup must not ask again.
 ASKED_BEFORE_EDITIONS = 14
+# The backlog cleanup is its own model pass on a tick after the letter has gone,
+# so it never delays the letter (23.5 minutes in one pass on 22.12.2026). A day
+# gives it this many attempts; what it finds goes in the next letter.
+CLEANUP_ATTEMPTS = 3
+EMPTY_CLEANUP = {"closed": [], "ask": [], "contradictions": []}
 
 
 def now() -> datetime:
@@ -172,7 +177,7 @@ def source_packet(moment: datetime, *, snapshot: Path | None = None,
               "daily_activity": standup_activity.collect(moment, str(DAY_ZONE), snapshot=snapshot,
                                                          start=start, carried=carried),
               "directions": product_memory.directions(),
-              "backlog": backlog_packet(start or moment - timedelta(hours=24), moment),
+              "backlog_changes": backlog_packet(start or moment - timedelta(hours=24), moment)["changes"],
               "recent_letters": startup_context.fit(
                   recent, startup_context.reference(recent, str(outbound.LEDGER)),
                   20_000, "daily recent letters")}
@@ -369,14 +374,12 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 "actions":[{{"text":"что владельцу нужно сделать самому","task_ids":[]}}],
 "decided":[{{"text":"что ты решил и делаешь сам — одна фраза","task_ids":[]}}],
 "deviations":[{{"text":"что случилось, что это значит, что делаешь","rows":[0]}}],
-"cleanup":{{"closed":[{{"what":"что закрыл","why":"сделано или потеряло актуальность — почему","product":"файл бэклога"}}],
-"ask":[{{"what":"что","question":"вопрос владельцу","product":"файл бэклога"}}],
-"contradictions":[{{"what":"что с чем расходится","already_recorded":false}}]}},
 "removed":[],"quiet":false,
 "gap":"строка пробела при insufficient, иначе пусто"}}
 Порядок письма: нужно от владельца (questions, actions), решил сам (decided), по направлениям
-(у каждого состояние, фраза status и работы), отклонения, уборка бэклога. Письмо читают с
-телефона: все работы суток программа положит во вложение, по вкладке на направление, а в
+(у каждого состояние, фраза status и работы), отклонения; уборку бэклога программа допишет
+сама из отдельного прохода. backlog_changes — правки бэклога за сутки: материал строк, не повод
+править бэклог. Письмо читают с телефона: все работы суток программа положит во вложение, по вкладке на направление, а в
 теле оставит у направления только открытые работы, которые владелец просил, поломки и
 достойное внимания, и строку «Сделано». Массивы могут быть пустыми.
 Направления. Перечень — directions источника: ключ и имя хранит продакт, и по нему письмо
@@ -398,7 +401,7 @@ recorded=false и назови основание в basis; не установ�
 breakage всегда true; у other true, только если работа актуальна, реально движется за сутки
 и влияет на то, что владелец получает или решает.
 Состояние: done — сделано и проверено; in_progress — идёт; stalled — стоит или ждёт события;
-waiting_owner — ждёт ответа или действия владельца из questions, actions или cleanup.ask;
+waiting_owner — ждёт ответа или действия владельца из questions или actions;
 broken — сломано и ещё не починено.
 progress «сколько из скольки» — только там, где есть настоящий перечень шагов: родительская
 задача с перечнем дочерних, серия задач одной цели, перечень этапов в постановке. Посчитай
@@ -413,17 +416,6 @@ waiting_owner, а отклонение не говорит, что ждёт ег
 Отклонения (deviations, до трёх) — обязательные новости required_job_news (все) и другие
 отклонения от обычного хода, важные владельцу сейчас. Если отклонение — то же событие, что
 строка rows, укажи её индекс в rows: письмо покажет событие один раз.
-Уборка бэклога — побочный результат этого же прохода. Бэклог — файлы backlog.directory
-(по одному на продукт, навык backlog), его изменения за сутки — backlog.changes. Сверь очередь,
-паузы и ожидания бэклога и плана (now, next, paused, contradictions) с тем, что показывают
-задачи и цели: что сделано, но не закрыто; что потеряло актуальность; что противоречит другой
-строке или фактам. Где владелец не ответил бы иначе (раздел «Как принимать решения»), закрой
-сам по навыку backlog: правка файла, коммит «Backlog <продукт>: …» и push, и назови в
-cleanup.closed. Перед закрытием посмотри git log этих файлов после конца окна: закрытое этой
-оперативкой в прежней попытке не закрывай второй раз, а назови в closed. Где нужен его выбор
-(его пауза, запрет, продуктовое решение), — cleanup.ask с вопросом; вопрос из
-backlog.asked_before не задавай повторно. Противоречие — в cleanup.contradictions,
-already_recorded=true, если оно уже есть в plan. Только настоящие находки с основанием.
 Каждый прежний id получает один outcomes. Каждый неснятый итог привяжи один раз
 в rows.outcome_ids, каждый шаг — в rows.plan_indexes.
 У строки без подтверждённых исходов опусти thread, task_ids и result_ids.
@@ -861,7 +853,13 @@ def validate_letter(data: dict, stored_directions: list[dict], activity: dict | 
         if (not isinstance(linked, list) or len(set(linked)) != len(linked)
                 or any(type(x) is not int or not 0 <= x < len(data["rows"]) for x in linked)):
             raise ValueError("Отклонение ссылается на строки rows по индексу")
-    cleanup = data.get("cleanup")
+    if data["quiet"] and (data["questions"] or data["actions"] or data["decided"] or data["deviations"]
+                          or standup_letter.removed_rows(data)
+                          or any(x["status"] != "перенесено" for x in data["outcomes"])):
+        raise ValueError("Тихий день содержит события")
+
+
+def validate_cleanup(cleanup) -> dict:
     if not isinstance(cleanup, dict) or set(cleanup) != {"closed", "ask", "contradictions"} \
             or not all(isinstance(value, list) for value in cleanup.values()):
         raise ValueError("Уборка бэклога: closed, ask и contradictions")
@@ -872,10 +870,89 @@ def validate_letter(data: dict, stored_directions: list[dict], activity: dict | 
                 bounded(row.get(field) if isinstance(row, dict) else None, 300)
     if any(type(row.get("already_recorded")) is not bool for row in cleanup["contradictions"]):
         raise ValueError("Противоречие требует already_recorded")
-    if data["quiet"] and (data["questions"] or data["actions"] or data["decided"] or data["deviations"]
-                          or standup_letter.removed_rows(data) or any(cleanup.values())
-                          or any(x["status"] != "перенесено" for x in data["outcomes"])):
-        raise ValueError("Тихий день содержит события")
+    return cleanup
+
+
+def cleanup_prompt(packet: dict) -> str:
+    return f"""Уборка бэклога после утренней оперативки. Верни только JSON:
+{{"closed":[{{"what":"что закрыл","why":"сделано или потеряло актуальность — почему","product":"файл бэклога"}}],
+"ask":[{{"what":"что","question":"вопрос владельцу","product":"файл бэклога"}}],
+"contradictions":[{{"what":"что с чем расходится","already_recorded":false}}]}}
+Бэклог — файлы backlog.directory (по одному на продукт, навык backlog), его изменения
+с начала суток оперативки — backlog.changes. Что сделано и в каком состоянии работы, — в
+edition: письмо, которое ушло владельцу сегодня (строки по направлениям, решения, вопросы).
+Сверь очередь, паузы и ожидания бэклога и плана (plan: now, next, paused, contradictions) с
+этими фактами: что сделано, но не закрыто; что потеряло актуальность; что противоречит другой
+строке или фактам. Где владелец не ответил бы иначе (раздел «Как принимать решения» в
+AGENTS.md), закрой сам по навыку backlog: правка файла, коммит «Backlog <продукт>: …» и push,
+и назови в closed. Закрытое этой уборкой в прежней попытке (видно в backlog.changes) не
+закрывай второй раз, а назови в closed. Где нужен его выбор (его пауза, запрет, продуктовое
+решение), — ask с вопросом; вопрос из backlog.asked_before не задавай повторно. Противоречие —
+в contradictions, already_recorded=true, если оно уже есть в plan. Только настоящие находки с
+основанием; не нашёл — пустые массивы. Пиши по-русски, без внутренних номеров, до 300 знаков.
+Источник:
+{startup_context.render(packet)}
+"""
+
+
+def parse_cleanup(text: str) -> dict:
+    decoder = json.JSONDecoder()
+    for index, character in enumerate(text):
+        if character != "{":
+            continue
+        try:
+            value, _ = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and set(value) == set(EMPTY_CLEANUP):
+            return validate_cleanup(value)
+    raise ValueError("уборка бэклога не вернула closed, ask и contradictions")
+
+
+def maybe_cleanup(moment: datetime, clock: Callable[[], datetime]) -> dict | None:
+    """The backlog cleanup of a day whose letter has gone; its result waits for the next letter."""
+    day = moment.astimezone(DAY_ZONE).date()
+    with outbound.Ledger() as ledger:
+        thread = ledger.thread("portfolio")
+        state = thread.get("daily_cleanup") or {}
+        editions = thread.get("daily_editions", [])
+        waiting = thread.get("daily_cleanup_pending") or EMPTY_CLEANUP
+    if state.get("day") == day.isoformat() and (state.get("done") or state.get("attempts", 0) >= CLEANUP_ATTEMPTS):
+        return None
+    if not editions or edition_day(editions[-1]) != day:
+        return None
+    composition = editions[-1].get("composition") or {}
+    start = (composition.get("activity_window") or {}).get("start")
+    start = datetime.fromisoformat(start) if start else moment - timedelta(hours=24)
+    backlog = backlog_packet(start, moment)
+    backlog["asked_before"] += [{"edition": "следующее письмо", **row} for row in waiting["ask"]]
+    packet = {"backlog": backlog, "plan": product_memory.plan_text(product_memory.current_plan()),
+              "edition": {key: composition.get(key) for key in
+                          ("directions", "rows", "questions", "actions", "decided", "deviations")}}
+    attempts = (state.get("attempts", 0) if state.get("day") == day.isoformat() else 0) + 1
+    try:
+        result = subprocess.run(
+            [str(ROUTER), "--entry", "print"], input=startup_context.checked_prompt(cleanup_prompt(packet)),
+            text=True, capture_output=True, cwd=HOME, env={**os.environ, "IS_SANDBOX": "1"},
+            timeout=model_timeout(moment + TICK_BUDGET, clock), check=False)
+        if result.returncode != 0:
+            import thread_tick
+            raise RuntimeError(thread_tick.engine_failure(result, "daily"))
+        found = parse_cleanup(result.stdout or "")
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired,
+            startup_context.InputLimitError, product_memory.ContentError) as error:
+        print(f"[daily cleanup] попытка {attempts}: {type(error).__name__}: {error}", file=sys.stderr)
+        with outbound.Ledger() as ledger:
+            ledger.thread("portfolio")["daily_cleanup"] = {"day": day.isoformat(), "attempts": attempts,
+                                                          "at": moment.isoformat(), "error": type(error).__name__}
+        return None
+    with outbound.Ledger() as ledger:
+        thread = ledger.thread("portfolio")
+        pending = thread.get("daily_cleanup_pending") or {key: [] for key in EMPTY_CLEANUP}
+        thread["daily_cleanup_pending"] = {key: pending[key] + found[key] for key in EMPTY_CLEANUP}
+        thread["daily_cleanup"] = {"day": day.isoformat(), "attempts": attempts, "done": True,
+                                   "at": moment.isoformat()}
+    return found
 
 
 def place_directions(data: dict, stored: list[dict]) -> None:
@@ -956,6 +1033,10 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         if not force:
             if pending:
                 return {**pending, "deferred": True}
+            found = maybe_cleanup(moment, clock)
+            if found is not None:
+                print(f"[daily cleanup] закрыто {len(found['closed'])}, вопросов {len(found['ask'])}, "
+                      f"противоречий {len(found['contradictions'])}", file=sys.stderr)
             return {"action": "skip", "reason": "daily standup already sent today",
                     "daily_delivered": True}
         # Explicit correction of a legacy refusal receipt (or an intentionally
@@ -995,6 +1076,10 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
             if packet.get("daily_activity") is not None:
                 data["activity_window"] = packet["daily_activity"]["window"]
             place_directions(data, packet.get("directions") or [])
+            with outbound.Ledger() as ledger:
+                data["cleanup"] = ledger.thread("portfolio").get("daily_cleanup_pending") or EMPTY_CLEANUP
+            if any(data["cleanup"].values()):
+                data["quiet"] = False
             labels = {x["id"]: x["product"] for x in
                       (packet["previous_editions"][-1]["plans"] if packet["previous_editions"] else [])}
             for row in data["outcomes"]:
@@ -1068,6 +1153,9 @@ def deliver_edition(moment: datetime, edition: dict) -> dict:
         thread = ledger.thread("portfolio")
         thread["daily_standup"] = delivery
         thread.pop("daily_held", None)
+        if (edition["daily_edition"].get("composition") or {}).get("cleanup") == thread.get("daily_cleanup_pending"):
+            # Told once: the cleanup found after the previous letter went in this one.
+            thread.pop("daily_cleanup_pending", None)
     return delivery
 
 

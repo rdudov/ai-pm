@@ -94,8 +94,7 @@ class CompactContract(unittest.TestCase):
         previous = [dict(plans=[{**value['plans'][0], 'id': 'old'}])]
         daily.validate_composition(value, previous)
         self.assertEqual(daily.render_plain(value), 'Без изменений. В работе 1, вопросов нет.')
-        for event in (dict(deviations=[dict(text='Новость', rows=[])]), dict(decided=[dict(text='Решил', task_ids=[])]),
-                      dict(cleanup=dict(closed=[dict(what='a', why='b')], ask=[], contradictions=[]))):
+        for event in (dict(deviations=[dict(text='Новость', rows=[])]), dict(decided=[dict(text='Решил', task_ids=[])])):
             with self.subTest(event=list(event)), self.assertRaises(ValueError):
                 daily.validate_composition({**value, **event}, previous)
 

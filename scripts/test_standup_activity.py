@@ -462,6 +462,7 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     assert daily.maybe_send(NOW)['action'] == 'send'
     provider.assert_called_once()
     assert len(snapshots) == 1 and not snapshots[0].exists()
+    monkeypatch.setattr(daily, 'maybe_cleanup', lambda *args: None)  # its own pass, tested in test_daily_standup
     assert daily.maybe_send(NOW)['action'] == 'skip'
     validate_activity.assert_called_once()
     sender.assert_called_once()

@@ -167,6 +167,54 @@ class DailyStandupRendering(unittest.TestCase):
                 daily.deliver_edition(datetime(2026, 12, 22, 7, tzinfo=timezone.utc), edition)
             self.assertEqual(add.called, stored)
 
+    def test_backlog_cleanup_runs_after_the_letter_once_a_day_and_goes_in_the_next_letter(self):
+        json = __import__("json")
+        found = {"closed": [{"what": "Сверка маржи", "why": "сделано", "product": "max.md"}],
+                 "ask": [], "contradictions": []}
+        with outbound.Ledger() as ledger:
+            ledger.thread("portfolio")["daily_editions"] = [{"event_id": "daily:2026-12-22", "composition": {
+                "activity_window": {"start": "2026-12-21T05:00:00+00:00"}, "rows": []}}]
+        at = datetime(2026, 12, 22, 5, 40, tzinfo=timezone.utc)
+        packet = {"directory": "b", "files": [], "changes": "", "asked_before": []}
+        model = mock.Mock(return_value=mock.Mock(returncode=0, stdout="notice " + json.dumps(found), stderr=""))
+        with mock.patch.object(daily, "backlog_packet", return_value=packet), \
+                mock.patch.object(daily.product_memory, "current_plan", return_value=None), \
+                mock.patch.object(daily.product_memory, "plan_text", return_value="plan"), \
+                mock.patch.object(daily.subprocess, "run", model):
+            self.assertEqual(daily.maybe_cleanup(at, lambda: at), found)
+            self.assertIsNone(daily.maybe_cleanup(at, lambda: at))  # done for the day
+        model.assert_called_once()
+        self.assertEqual(model.call_args.args[0][1:3], ["--entry", "print"])
+        with outbound.Ledger() as ledger:
+            self.assertEqual(ledger.thread("portfolio")["daily_cleanup_pending"], found)
+        edition = {"event_id": "daily:2026-12-23", "subject": "s", "plain": "p", "html": "h",
+                   "daily_edition": {"composition": {"cleanup": found}}}
+        with mock.patch.object(thread_tick, "deliver", return_value={"action": "send"}):
+            daily.deliver_edition(datetime(2026, 12, 23, 5, tzinfo=timezone.utc), edition)
+        with outbound.Ledger() as ledger:
+            self.assertNotIn("daily_cleanup_pending", ledger.thread("portfolio"))
+
+    def test_backlog_cleanup_failure_is_retried_a_bounded_number_of_times_and_never_mails(self):
+        with outbound.Ledger() as ledger:
+            ledger.thread("portfolio")["daily_editions"] = [{"event_id": "daily:2026-12-22", "composition": {}}]
+        at = datetime(2026, 12, 22, 5, 40, tzinfo=timezone.utc)
+        model = mock.Mock(return_value=mock.Mock(returncode=0, stdout="no json", stderr=""))
+        with mock.patch.object(daily, "backlog_packet", return_value={"asked_before": []}), \
+                mock.patch.object(daily.product_memory, "current_plan", return_value=None), \
+                mock.patch.object(daily.product_memory, "plan_text", return_value="plan"), \
+                mock.patch.object(daily.subprocess, "run", model), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for _ in range(daily.CLEANUP_ATTEMPTS + 2):
+                self.assertIsNone(daily.maybe_cleanup(at, lambda: at))
+        self.assertEqual(model.call_count, daily.CLEANUP_ATTEMPTS)
+        with outbound.Ledger() as ledger:
+            self.assertNotIn("daily_cleanup_pending", ledger.thread("portfolio"))
+
+    def test_composition_prompt_leaves_the_backlog_alone(self):
+        text = daily.prompt({"plan": "plan", "backlog_changes": ""}, "2026-12-22")
+        self.assertNotIn('"cleanup"', text)
+        self.assertNotIn("push", text)
+
     def test_parser_ignores_router_notice_before_json(self):
         parsed = daily.parse_composition("route notice\n" + __import__("json").dumps(SAMPLE))
         self.assertEqual(parsed["intro"], SAMPLE["intro"])
