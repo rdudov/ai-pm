@@ -38,7 +38,7 @@
     }
   },
   "server_sweep": {
-    "comment": "Weekly sweep (scripts/server_sweep.py), run by the process tick on the first firing at or after weekday/hour (0 = Monday, local zone of the standup). Hosts: empty ssh = this machine; each ssh entry is one hop. Product units come from the task system's products.json; health_units adds the rest. backup.important: globs of important data per host, judged against the backup policy roots and the borg script's paths. robot_letters: the trading robot's saved daily letters, read for signals without orders; expected: bets whose refusal codes are intended, each with the decision that made them so (any other reason is a failure).",
+    "comment": "Weekly sweep (scripts/server_sweep.py), run by the process tick on the first firing at or after weekday/hour (0 = Monday, local zone of the standup). Hosts: empty ssh = this machine; each ssh entry is one hop. Product units come from the task system's products.json; health_units adds the rest. backup.important: globs of important data per host, judged against the backup policy roots and the borg script's paths. robot_letters: the trading robot's saved daily letters, read for signals without orders; a signal without an order is a failure unless the composition the robot runs switches that bet's entry off (entry_enabled false), read on the robot's machine by its own loader from the arguments of composition.unit.",
     "weekday": 0,
     "hour": 11,
     "disk_percent": 85,
@@ -128,13 +128,13 @@
       "host": "prod",
       "glob": "/opt/projects/robot/logs/daily-report-*.txt",
       "days": 7,
-      "expected": [
-        {
-          "bet": "retired-bet-id",
-          "codes": ["entry_disabled"],
-          "decision": "task 1234: the bet only manages positions it already holds"
-        }
-      ]
+      "composition": {
+        "unit": "robot-portfolio.service",
+        "parser": "robot.cli:build_parser",
+        "loader": "robot.portfolio:load_manifest",
+        "python": "/opt/projects/robot/.venv/bin/python",
+        "pythonpath": "/opt/projects/robot/src"
+      }
     }
   }
 }

@@ -407,36 +407,43 @@ def test_the_robot_is_healthy_only_when_signals_became_orders(monkeypatch):
     assert any("N7-GD" in what and "new_five_money_incomplete" in what for what in whats)
 
 
-def test_a_named_reason_is_not_health_unless_the_installation_expects_it(monkeypatch):
+def test_only_a_bet_whose_entry_the_running_composition_switches_off_is_not_a_failure(monkeypatch):
     # 05.12: five N7-Si signals, no order, the robot named
-    # new_five_money_incomplete -- the owner called that a failure.
+    # new_five_money_incomplete -- the owner called that a failure. The ED bet's
+    # entry is switched off in the composition the robot runs.
     now = datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
-    text = robot_letter("2026-12-21", [
-        ("N7-Si", "Дала сигнал на вход; заявка не отправлена",
-         "с 09:04 до 14:16 МСК: new_five_money_incomplete (причина не переведена)"),
-        ("t661:ED:vol_router", "Дала сигнал на вход; заявка не отправлена",
-         "в 06:10 МСК: entry_disabled (причина не переведена)")])
-    monkeypatch.setattr(sweep, "run", fake_remote([("python3", text)]))
-    expected = [{"bet": "t661:ED:vol_router", "codes": ["entry_disabled"], "decision": "1609: только выход"}]
-    conf = {"host": "83", "glob": "/x/*.txt", "expected": expected}
-    facts, listed = sweep.robot_letters(conf, {"ssh": ["83"]}, now)
-    assert facts["healthy"] is False
-    by_bet = {bet: entry for entry in listed for bet in ("N7-Si", "t661:ED:vol_router") if f" · {bet} · " in entry["what"]}
-    assert by_bet["N7-Si"]["expected"] is False
-    assert by_bet["t661:ED:vol_router"]["expected"] is True
-    assert "задуманный отказ: 1609: только выход" in by_bet["t661:ED:vol_router"]["what"]
+    ed = ("t661:ED:vol_router", "Дала сигнал на вход; заявка не отправлена",
+          "в 06:10 МСК: entry_disabled (причина не переведена)")
+    si = ("N7-Si", "Дала сигнал на вход; заявка не отправлена",
+          "с 09:04 до 14:16 МСК: new_five_money_incomplete (причина не переведена)")
+    composition = json.dumps({"version": "portfolio20-v", "entry": {"t661:ED:vol_router": False, "N7-Si": True}})
+    conf = {"host": "83", "glob": "/x/*.txt",
+            "composition": {"unit": "robot.service", "python": "/robot/python", "pythonpath": "/robot/src",
+                            "parser": "robot.cli:build_parser", "loader": "robot.portfolio:load_composition"}}
 
-    only_expected = robot_letter("2026-12-21", [("t661:ED:vol_router", "Дала сигнал на вход; заявка не отправлена",
-                                                 "в 06:10 МСК: entry_disabled (причина не переведена)")])
-    monkeypatch.setattr(sweep, "run", fake_remote([("python3", only_expected)]))
-    assert sweep.robot_letters(conf, {"ssh": ["83"]}, now)[0]["healthy"] is True
-    # The same code for another bet, or another code with it, is not expected.
-    mixed = robot_letter("2026-12-21", [("t661:ED:vol_router", "Дала сигнал на вход; заявка не отправлена",
-                                         "в 06:10 МСК: entry_disabled, risk_rejected")])
-    monkeypatch.setattr(sweep, "run", fake_remote([("python3", mixed)]))
-    assert sweep.robot_letters(conf, {"ssh": ["83"]}, now)[0]["healthy"] is False
-    monkeypatch.setattr(sweep, "run", fake_remote([("python3", only_expected)]))
-    assert sweep.robot_letters({**conf, "expected": []}, {"ssh": ["83"]}, now)[0]["healthy"] is False
+    def letters(*bets, answer=composition):
+        monkeypatch.setattr(sweep, "run", fake_remote([("load_composition", answer),
+                                                       ("python3", robot_letter("2026-12-21", list(bets)))]))
+        return sweep.robot_letters(conf, {"ssh": ["83"]}, now)
+
+    facts, listed = letters(si, ed)
+    assert facts["healthy"] is False and facts["composition"] == "portfolio20-v"
+    assert [entry["what"] for entry in listed if "N7-Si" in entry["what"]]
+    assert not [entry for entry in listed if "vol_router" in entry["what"]]
+    assert facts["letters"][0]["entry_switched_off"] == ["t661:ED:vol_router"]
+
+    facts, listed = letters(ed)
+    assert facts["healthy"] is True and listed == []
+    # The reason's words decide nothing: entry_disabled on a bet the
+    # composition lets enter is a failure.
+    facts, _ = letters(("N7-Si", *ed[1:]))
+    assert facts["healthy"] is False
+    # Without a readable composition nothing is switched off.
+    facts, listed = letters(ed, answer="")
+    assert facts["healthy"] is False
+    assert {entry["key"] for entry in listed} >= {"robot:83:composition-unreadable"}
+    facts, _ = sweep.robot_letters({**conf, "composition": None}, {"ssh": ["83"]}, now)
+    assert facts["healthy"] is False
 
 
 def test_a_missing_letter_or_a_halt_is_not_health(monkeypatch):

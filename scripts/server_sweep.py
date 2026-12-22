@@ -23,7 +23,8 @@ the product's own `process` tick, and on request from the command line:
 * health -- the units of every product in the product table and the extra units
   the installation names, and the trading robot's own daily letters: every
   signal that did not become an order is listed with the robot's reason, and
-  only a refusal the installation names with its decision is not a failure.
+  only a bet whose entry the robot's own running composition switches off
+  (`entry_enabled: false`) is not a failure.
 
 What is unambiguously the product's own is removed here, each class under an
 owner decision that already exists: temporary entries of closed tasks, Python
@@ -808,10 +809,11 @@ def robot_letters(conf: dict, host: dict, now: datetime) -> tuple[dict, list[dic
     sweep reads the saved letters of the last `days` days instead of reading the
     trading journal a second time. The robot is healthy for the sweep only when
     every letter is there, the loop was not halted, and every signal became an
-    order -- unless the installation names that bet and every refusal code the
-    robot gave for it in `expected`, each entry with the decision that made the
-    refusal intended. Any other reason, translated or not, is a failure: a
-    named reason is not an explanation.
+    order -- unless the composition the robot runs keeps that bet's entry
+    switched off (`robot_entry`), which is the robot's own record of the
+    decision. Such a signal is counted in the day's facts and not listed. Any
+    reason the letter gives, translated or not, is a failure: a named reason is
+    not an explanation.
     """
     days = int(conf.get("days", 7))
     # Only the sections that matter travel: a heading is an upper-case line.
@@ -849,6 +851,7 @@ def robot_letters(conf: dict, host: dict, now: datetime) -> tuple[dict, list[dic
         listed.append(item("robot", conf["host"], f"дневного письма робота за {expected} нет "
                            f"(последнее — {newest or 'не найдено'})", key="letter-missing"))
     healthy = not listed
+    composition = None
     for day, lines in sorted(letters.items()):
         section = None
         signals = None
@@ -873,36 +876,73 @@ def robot_letters(conf: dict, host: dict, now: datetime) -> tuple[dict, list[dic
                     reason = following.removeprefix("задержки и отказы:").strip() \
                         if following.startswith("задержки и отказы:") else ""
                     missed.append({"bet": text, "reason": reason})
+        entry_off = []
         for entry in missed:
+            if composition is None:
+                composition, problem = robot_entry(conf, host)
+                if problem:
+                    listed.append(problem)
+            # The letter's bet line carries the bet id as one of its parts.
+            ids = [part for part in entry["bet"].split(" · ") if part in composition["entry"]]
+            if len(ids) == 1 and composition["entry"][ids[0]] is False:
+                entry_off.append(ids[0])
+                continue
             bet = entry["bet"].split(" · ")[0:2]
-            decision = _expected_refusal(conf.get("expected") or [], entry["bet"].split(" · "), entry["reason"])
-            what = (f"{day}: сигнал без заявки — {entry['bet']}; причина робота: "
-                    f"{entry['reason'] or 'не названа'}")
-            if decision:
-                what += f"; задуманный отказ: {decision}"
-            listed.append(item("robot", conf["host"], what, key=f"{day}:{' · '.join(bet)}",
-                               expected=bool(decision)))
-            healthy = healthy and bool(decision)
+            listed.append(item("robot", conf["host"], f"{day}: сигнал без заявки — {entry['bet']}; "
+                               f"причина робота: {entry['reason'] or 'не названа'}",
+                               key=f"{day}:{' · '.join(bet)}"))
+            healthy = False
         for text in unfilled:
             listed.append(item("robot", conf["host"], f"{day}: неисполненная заявка — {text}",
                                key=f"{day}:unfilled:{hashlib.sha256(text.encode()).hexdigest()[:12]}"))
         summary.append({"day": day, "entry_signals": signals, "signals_without_order": len(missed),
-                        "unexpected_unfilled": len(unfilled)})
-    return {"letters": summary, "healthy": healthy, "newest_letter": newest}, listed
+                        "entry_switched_off": entry_off, "unexpected_unfilled": len(unfilled)})
+    robot = {"letters": summary, "healthy": healthy, "newest_letter": newest}
+    if composition:
+        robot["composition"] = composition["version"]
+    return robot, listed
 
 
-def _expected_refusal(expected: list[dict], parts: list[str], reason: str) -> str | None:
-    """The decision that makes this refusal intended, or None.
+# Run on the robot's machine in the robot's own environment: the arguments its
+# portfolio unit starts with, parsed by the robot's own command line parser,
+# name the composition, and the robot's own composition loader gives each bet's
+# `entry_enabled`. Both are named by the installation as "module:function".
+COMPOSITION_READER = """\
+import importlib, json, re, shlex, subprocess, sys
+def named(spec):
+    module, function = spec.split(":")
+    return getattr(importlib.import_module(module), function)
+unit, parser, loader = sys.argv[1:4]
+shown = subprocess.run(["systemctl", "show", "-p", "ExecStart", "--value", unit],
+                       capture_output=True, text=True, check=True).stdout
+argv = shlex.split(re.search(r"argv\\[\\]=(.*?) ; ", shown).group(1))
+args = named(parser)().parse_args(argv[argv.index(parser.split(":")[0]) + 1:])
+manifest = named(loader)(getattr(args, "composition", "old19"), mm_mode=getattr(args, "mm_mode", None),
+                         old9_mm=getattr(args, "old9_mm", False))
+print(json.dumps({"version": manifest.get("portfolio_version"),
+                  "entry": {bet["id"]: bet.get("entry_enabled", True) for bet in manifest["bets"]}}))
+"""
 
-    `parts` is the robot's bet line split at « · » (the bet's id is one of
-    them). It counts only when a configured entry names this bet and every refusal
-    code in the robot's reason is one of that entry's codes.
+
+def robot_entry(conf: dict, host: dict) -> tuple[dict, dict | None]:
+    """The robot's running composition: its version and `entry_enabled` by bet id.
+
+    Read on the robot's machine; an unreadable composition is listed and
+    switches nothing off.
     """
-    codes = set(re.findall(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", reason))
-    for entry in expected:
-        if entry.get("bet") in parts and codes and codes <= set(entry.get("codes") or []):
-            return entry.get("decision") or "?"
-    return None
+    source = conf.get("composition")
+    if not source:
+        return {"version": None, "entry": {}}, None
+    result = run(host, ["env", f"PYTHONPATH={source['pythonpath']}", source["python"], "-c",
+                        COMPOSITION_READER, source["unit"], source["parser"], source["loader"]])
+    try:
+        value = json.loads(result.stdout)
+        return {"version": value.get("version"),
+                "entry": {str(bet): bool(enabled) for bet, enabled in value["entry"].items()}}, None
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+        return {"version": None, "entry": {}}, item(
+            "robot", conf["host"], "состав робота не прочитан: "
+            + (result.stderr.strip()[-200:] or "пустой ответ"), key="composition-unreadable")
 
 
 # --------------------------------------------------------------------------
