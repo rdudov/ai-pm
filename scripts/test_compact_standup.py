@@ -1,5 +1,6 @@
 """Contract boundaries, journal-to-news and continuity of the concise edition."""
 import copy
+import re
 import json
 import subprocess
 import unittest
@@ -52,15 +53,43 @@ class CompactContract(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError): daily.validate_composition(value, [])
 
-    def test_one_rebuild_then_refusal_and_engine_failure_not_retried(self):
+    def test_one_correction_then_refusal_and_engine_failure_not_retried(self):
         bad = copy.deepcopy(SAMPLE); bad['rows'][0]['work'] = 'x' * 91
         for answers, accepted in [([bad, SAMPLE], True), ([bad, bad], False)]:
-            with mock.patch.object(daily.subprocess, 'run', side_effect=[
-                subprocess.CompletedProcess([], 0, json.dumps(x), '') for x in answers]) as run:
+            seen = []
+
+            def model(*args, input, **kwargs):
+                seen.append(input)
+                if len(seen) == 2:
+                    # The second pass corrects the rejected answer, which is still on disk.
+                    previous = re.search(r'лежит в "([^"]+)"', input).group(1)
+                    self.assertEqual(json.loads(open(previous, encoding='utf-8').read()), bad)
+                return subprocess.CompletedProcess([], 0, json.dumps(answers[len(seen) - 1]), '')
+
+            with mock.patch.object(daily.subprocess, 'run', side_effect=model) as run:
                 if accepted: daily.compose({}, '2026-11-16')
                 else:
                     with self.assertRaises(ValueError): daily.compose({}, '2026-11-16')
                 self.assertEqual(run.call_count, 2)
+            self.assertNotIn('лежит в', seen[0])
+            self.assertIn('Не составляй письмо заново', seen[1])
+            self.assertIn('90', seen[1].rsplit('отклонила:', 1)[1])
+
+    def test_a_recorded_origin_passes_compose_with_the_days_activity(self):
+        # 23.12.2026: compose() validated the answer a second time without the
+        # day's activity and refused rows whose origin the task header records.
+        activity = dict(candidates=[dict(id='2004', origin=dict(kind='owner_request', ref='mail:1'))])
+        value = two_directions()
+        value['rows'][1].update(task_ids=['2004'], result_ids=['2004/1'],
+                                origin=dict(kind='owner_request', recorded=True, basis='поле origin'))
+        value['activity_assessments'] = [dict(results=[dict(id='2004/1', takeaway='Правка принята')])]
+        packet = dict(daily_activity=activity, directions=STORED)
+        with mock.patch.object(daily.standup_activity, 'validate') as sources, \
+                mock.patch.object(daily.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps(value), '')) as run:
+            self.assertEqual(daily.compose(packet, '2026-12-23'), value)
+        self.assertEqual(run.call_count, 1)
+        self.assertIs(sources.call_args.args[1], activity)
         with mock.patch.object(daily.subprocess, 'run', return_value=subprocess.CompletedProcess([], 2, '', 'fail')) as run:
             with self.assertRaises(RuntimeError): daily.compose({}, '2026-11-16')
             self.assertEqual(run.call_count, 1)

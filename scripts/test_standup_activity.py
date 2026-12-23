@@ -274,14 +274,16 @@ def test_composer_reads_only_the_current_receipted_complete_file(runtime, monkey
     calls = []
 
     def engine(command, *, input, **kwargs):
-        path = Path(json.loads(re.search(r'в ("[^"\n]*/response\.json")', input)[1]))
+        path = Path(json.loads(re.search(r'в ("[^"\n]*/response-\d\.json")', input)[1]))
         attempt = re.search(r'"standup_attempt": "([a-f0-9]{64})"', input)[1]
         calls.append((path, attempt))
         if len(calls) == 1:
             path.write_bytes(complete)
             return subprocess.CompletedProcess(command, 0, str(path), "")
         previous, previous_attempt = calls[0]
-        assert path != previous and not previous.exists() and attempt != previous_attempt
+        # The rejected answer stays on disk for the correction, under its own name.
+        assert path != previous and previous.exists() and attempt != previous_attempt
+        assert json.dumps(str(previous), ensure_ascii=False) in input.rsplit("лежит в", 1)[1]
         blob = b"\n" * 1_000_000 + complete
         if second == "partial":
             blob = blob[:-1]

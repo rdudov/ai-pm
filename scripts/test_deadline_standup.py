@@ -361,3 +361,27 @@ def test_partial_edition_carries_the_day_traces_without_the_model(home):
     facts = json.loads(model.call_args.args[0].split("\n\n", 1)[1])
     traces = facts["следы_суток_без_сверки"]
     assert traces["коммиты"] == commits and traces["изменившиеся_задачи"] == tasks
+
+
+def test_partial_edition_gets_the_owners_exclusions_the_full_one_reads(home):
+    # The full composer reads each product's «Не делаем» in its snapshots; the
+    # partial one wrote the day's traces without them and repeated what the
+    # owner keeps out of the standup (23.12.2026).
+    memory = daily.product_memory
+    path = memory.start_product("robot")
+    text = path.read_text(encoding="utf-8")
+    rule = "- Оперативка без подробностей сделок робота."
+    memory.replace_snapshot("robot", text.replace("## Не делаем\n", "## Не делаем\n" + rule + "\n"),
+                            daily.hashlib.sha256(path.read_bytes()).hexdigest())
+    with mock.patch.object(tick, "ask_for_letter", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(LETTER, ensure_ascii=False), "")) as model, \
+            mock.patch.object(tick, "send_mail", return_value="gmail-22"):
+        quiet(lambda: daily.maybe_send(CUT + timedelta(hours=2, minutes=20)))
+    request = model.call_args.args[0]
+    facts = json.loads(request.split("\n\n", 1)[1])
+    assert rule in facts["не_делаем_по_продуктам"]["robot"]
+    assert "не_делаем_по_продуктам" in request.split("\n\n", 1)[0]
+    assert "«Не делаем»" in daily.prompt({}, "2026-12-22")
+    # The owner's rule that trades stay in the robot's report reaches both composers.
+    assert daily.TRADES_STAY_OUT in request.split("\n\n", 1)[0]
+    assert daily.TRADES_STAY_OUT in daily.prompt({}, "2026-12-22")

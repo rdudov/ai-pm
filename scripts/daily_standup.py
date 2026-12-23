@@ -66,6 +66,14 @@ ASKED_BEFORE_EDITIONS = 14
 # gives it this many attempts; what it finds goes in the next letter.
 CLEANUP_ATTEMPTS = 3
 EMPTY_CLEANUP = {"closed": [], "ask": [], "contradictions": []}
+# The owner's standing rule for both the full and the partial edition (his
+# answer of 17.12.2026, recorded among the product's decisions): the standup is
+# about work; the trades themselves reach him in the robot's own report. The
+# partial composer saw task statuses verbatim and repeated a trade (23.12.2026).
+TRADES_STAY_OUT = ("Оперативка — о работах, а не о сделках: позиции, объёмы, цены входа и выхода, цели, "
+                   "стопы и суммы сделок торгового робота не пиши ни в теле, ни во вложении — владелец "
+                   "получает их в отчёте робота. Результат работы робота называй словами: что проверено, "
+                   "что изменилось, что мешает.")
 
 
 def now() -> datetime:
@@ -551,6 +559,9 @@ takeaway в той же строке, если исход лишь этап то
 состояние stalled строки с фразой, чего ждём и что это задерживает.
 Внутренние обозначения расшифруй или опусти. Не выдавай ярлык за объяснение.
 Не выдумывай актуальность, факты, сроки или поручения владельцу. Числа образца не константы.
+{TRADES_STAY_OUT}
+Раздел «Не делаем» в snapshots — указания владельца, в том числе чего не писать в оперативке;
+соблюдай их во всём, что пишешь: теле, строках, takeaway и вложении.
 Тихий день: quiet=true, короткое «Без изменений. В работе N, вопросов нет»;
 в этом случае план и итоги всё равно сохраняются, но никаких новых событий,
 вопросов, решений, снятий и уборки. Не используй quiet для сокрытия обязательной новости.
@@ -667,12 +678,27 @@ def model_timeout(until: datetime | None, clock: Callable[[], datetime] = now) -
     return min(MODEL_TIMEOUT, left)
 
 
+def correction_request(original: str, previous: Path, error: Exception) -> str:
+    """Fix the answer this attempt already wrote instead of composing it again.
+
+    A rebuild from scratch takes as long as the first pass (20-25 minutes on
+    23.12.2026) and never fit in what was left of the tick; the model then
+    started over on the next tick. The rejected answer stays on disk and only
+    the named defect is corrected.
+    """
+    return (original + "\n\nТвой ответ уже составлен и лежит в "
+            f"{json.dumps(str(previous), ensure_ascii=False)}. Программа его отклонила: {error}\n"
+            "Не составляй письмо заново и не перечитывай источники ради уже готового: исправь в этом "
+            "ответе только названное (при необходимости дочитай то, что нужно для исправления), "
+            "остальное оставь как есть, и верни исправленный ответ полностью, как сказано выше.")
+
+
 def compose(packet: dict, local_date: str, *, snapshot: Path | None = None,
             until: datetime | None = None, clock: Callable[[], datetime] = now) -> dict:
     original = request = prompt(packet, local_date, snapshot=snapshot)
-    for attempt in range(2):
-        with tempfile.TemporaryDirectory(prefix="daily-standup-") as directory:
-            path = Path(directory) / "response.json"
+    with tempfile.TemporaryDirectory(prefix="daily-standup-") as directory:
+        for attempt in range(2):
+            path = Path(directory) / f"response-{attempt}.json"
             attempt_id, model_input = composition_request(request, path)
             result = subprocess.run(
                 [str(ROUTER), "--entry", "print"], input=model_input, text=True,
@@ -693,7 +719,12 @@ def compose(packet: dict, local_date: str, *, snapshot: Path | None = None,
             except (ValueError, KeyError, TypeError) as error:
                 if attempt:
                     raise
-                request = original + "\nПересобери один раз: " + str(error)
+                previous = path
+                if not path.is_file():
+                    # The answer came inline; keep it where the correction can read it.
+                    previous = Path(directory) / "rejected-answer.txt"
+                    previous.write_text(result.stdout or "", encoding="utf-8")
+                request = correction_request(original, previous, error)
     raise AssertionError("unreachable")
 
 
@@ -1169,6 +1200,16 @@ def send_held_or_partial(moment: datetime, day: date, event_id: str, start: date
     return send_partial(moment, day, event_id, start, failure, carried)
 
 
+def owner_exclusions() -> dict[str, str]:
+    """Each product's «Не делаем», verbatim: what the owner keeps out, the standup included."""
+    rules = {}
+    for slug in product_memory.slugs():
+        text = product_memory.section_text(product_memory.read_snapshot(slug), "Не делаем").strip()
+        if text:
+            rules[slug] = text
+    return rules
+
+
 GAP_CAUSES = {
     "sources": "не прочитались исходные материалы суток",
     "composition": "модель не собрала сверку суток",
@@ -1213,6 +1254,13 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
                             for row in carried],
     }
     try:
+        # The owner's standing exclusions live in each product's «Не делаем»;
+        # the full composer reads them in the snapshots, so this one gets them too.
+        if rules := owner_exclusions():
+            facts["не_делаем_по_продуктам"] = rules
+    except product_memory.ContentError as error:
+        print(f"[daily partial] указания «Не делаем» не прочитаны: {error}", file=sys.stderr)
+    try:
         if stored := product_memory.directions():
             facts["направления"] = [row["title"] for row in stored]
     except product_memory.ContentError as error:
@@ -1248,7 +1296,8 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
         "portfolio", "daily",
         f"оперативка за {day:%d.%m} к сроку 10:30 собрана не целиком; это выпуск с тем, "
         "что есть, и строкой о том, чего не хватает, что это меняет и когда продакт вернётся с остальным; "
-        "следы суток — по направлениям, если они даны",
+        "следы суток — по направлениям, если они даны; не_делаем_по_продуктам — указания владельца, "
+        "чего не писать в оперативке: соблюдай их и в пересказе следов. " + TRADES_STAY_OUT,
         facts, moment, event_id=event_id, selected_by="daily_partial",
         daily_edition={"composition": composition, "plans": carried,
                        "previous_event_id": editions[-1]["event_id"] if editions else None})
