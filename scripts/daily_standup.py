@@ -683,9 +683,9 @@ def compose(packet: dict, local_date: str, *, snapshot: Path | None = None,
                 raise RuntimeError(thread_tick.engine_failure(result, "daily"))
             try:
                 data = compose_response(result.stdout or "", path, attempt_id, packet, snapshot=snapshot)
+                # compose_response already ran validate_composition with the
+                # day's activity; a second pass without it rejected recorded origins.
                 check_job_news(data, packet)
-                validate_composition(data, packet.get("previous_editions", []),
-                                     directions=packet.get("directions"))
                 return data
             except standup_activity.SourceUnavailable:
                 # Rewriting the answer cannot restore the verified source bytes.
