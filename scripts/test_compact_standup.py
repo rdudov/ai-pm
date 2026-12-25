@@ -2,7 +2,9 @@
 import copy
 import re
 import json
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -278,6 +280,46 @@ class JournalNews(unittest.TestCase):
         self.assertEqual(state[0]['state'], 'unknown')
         self.assertIn('неизвестно', jobs.required_news(state, None)[0])
         self.assertEqual(jobs.summarize([], CONFIG, NOW)['state'], 'unknown')
+
+    def test_preservation_report_and_newer_native_failure_without_journal(self):
+        started = NOW - timedelta(days=2)
+        finished = started + timedelta(minutes=2)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            report, native = root / 'report.json', root / 'native.txt'
+            report.write_text(json.dumps({
+                'schema_version': 1, 'state': 'complete', 'exit_status': 0, 'unit': CONFIG['unit'],
+                'hosts': ['fixture'], 'boot_id': 'boot', 'started_at': started.isoformat(),
+                'finished_at': finished.isoformat(), 'started_monotonic_us': 11,
+                'finished_monotonic_us': 19, 'errors': [],
+                'servers': [{'host': 'fixture', 'errors': [], 'repositories': [
+                    {'path': '/fixture', 'findings': ['Найдена неопубликованная ветка.'], 'errors': []}]}],
+            }))
+            settings = {'hosts': ['fixture'], 'max_age_days': 8,
+                        'file_argv': ['cat', str(report)], 'unit_argv': ['cat', str(native)]}
+            config = dict(CONFIG, journal_argv=['true'], preservation_report=settings)
+            with mock.patch.object(jobs.product_memory, 'installation', return_value={'regular_jobs': [config]}):
+                for changed, start_us, exit_us, active, result, code, status in (
+                    (finished, 10, 20, 'inactive', 'success', 1, 0),
+                    (finished + timedelta(minutes=1), 30, 40, 'failed', 'signal', 2, 9),
+                ):
+                    properties = {
+                        'Id': CONFIG['unit'], 'BootID': 'boot', 'ActiveState': active, 'Result': result,
+                        'ExecMainStartTimestamp': f'@{int(started.timestamp())}',
+                        'StateChangeTimestamp': f'@{int(changed.timestamp())}',
+                        'ExecMainStartTimestampMonotonic': start_us, 'ExecMainExitTimestampMonotonic': exit_us,
+                        'ExecMainCode': code, 'ExecMainStatus': status,
+                    }
+                    native.write_text(''.join(f'{key}={value}\n' for key, value in properties.items()))
+                    state = jobs.collect(NOW)[0]
+                    if status == 0:
+                        self.assertEqual((state['state'], state['last_success']), ('ok', finished.isoformat()))
+                        self.assertEqual(state['report']['findings'], 1)
+                    else:
+                        self.assertEqual(state['state'], 'failed')
+                        self.assertNotIn('report', state)
+                        self.assertEqual(state['last_saved_report']['findings'], 1)
+                        self.assertIn('signal', jobs.required_news([state], None)[0])
 
     def test_multiple_jobs_bounded_and_mandatory_even_after_success(self):
         states = [dict(episode(97, True), id=str(i), title=f'Работа {i}') for i in range(5)]
