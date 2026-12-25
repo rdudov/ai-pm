@@ -70,8 +70,8 @@ EMPTY_CLEANUP = {"closed": [], "ask": [], "contradictions": []}
 # answer of 17.12.2026, recorded among the product's decisions): the standup is
 # about work; the trades themselves reach him in the robot's own report. The
 # partial composer saw task statuses verbatim and repeated a trade (23.12.2026).
-TRADES_STAY_OUT = ("Оперативка — о работах, а не о сделках: позиции, объёмы, цены входа и выхода, цели, "
-                   "стопы и суммы сделок торгового робота не пиши ни в теле, ни во вложении — владелец "
+TRADES_STAY_OUT = ("Оперативка — о работах, а не о сделках: позиции, объёмы, цены, цели, стопы, "
+                   "суммы сделок и прибыль торгового робота не пиши ни в теле, ни во вложении — владелец "
                    "получает их в отчёте робота. Результат работы робота называй словами: что проверено, "
                    "что изменилось, что мешает.")
 
