@@ -139,19 +139,25 @@ def test_late_failure_falls_through_to_the_partial_edition(home):
 
 def test_partial_deadline_crossed_during_composition_is_visible_on_retry(home):
     moment = CUT + timedelta(hours=2, minutes=20)
-    due = {**PLAN, "deadline": "В 10:21 МСК", "due_at": "2026-12-22T10:21:00+03:00"}
-    future = {**PLAN, "id": PLAN["id"] + "-2", "deadline": "В 10:40 МСК",
+    due = {**PLAN, "product": "Проверка инструкции", "action": "Проверить инструкцию",
+           "result": "Получить заключение", "deadline": "В 10:21 МСК",
+           "due_at": "2026-12-22T10:21:00+03:00"}
+    future = {**due, "id": PLAN["id"] + "-2", "deadline": "В 10:40 МСК",
               "due_at": "2026-12-22T07:40:00Z"}
+    conditional = {**due, "id": PLAN["id"] + "-3", "deadline": "После ответа", "due_at": None}
+    plans = [due, future, conditional]
     with outbound.Ledger() as ledger:
-        ledger.thread("portfolio")["daily_editions"][-1]["plans"] = [due, future]
+        ledger.thread("portfolio")["daily_editions"][-1]["plans"] = plans
     current_time = [moment]
+    letter = {**LETTER, "body": "Проверка инструкции назначена на 10:21 МСК. Итог остаётся на сверку."}
 
     def compose(request):
+        assert request.count(daily.SCHEDULED_STEPS) == 1
         facts = json.loads(request.split("\n\n", 1)[1])
         assert [row["deadline"] for row in facts["обещания_прежнего_выпуска"]] == [
-            due["deadline"], future["deadline"]]
+            row["deadline"] for row in plans]
         current_time[0] += timedelta(minutes=1)
-        return subprocess.CompletedProcess([], 0, json.dumps(LETTER), "")
+        return subprocess.CompletedProcess([], 0, json.dumps(letter), "")
 
     with mock.patch.object(daily, "tick_clock", return_value=lambda: current_time[0]), \
             mock.patch.object(tick, "ask_for_letter", side_effect=compose) as model, \
@@ -165,11 +171,11 @@ def test_partial_deadline_crossed_during_composition_is_visible_on_retry(home):
     assert model.call_count == mail.call_count == 2
     for send in mail.call_args_list:
         body = send.args[1]
-        assert body.startswith(LETTER["body"])
-        assert "Сроки прошли к отправке" in body
-        assert due["deadline"] in body and future["deadline"] not in body
+        text, overdue = body.split("\n\nСроки прошли к отправке\n")
+        assert text == letter["body"]
+        assert overdue == "- Проверка инструкции — В 10:21 МСК"
     assert second["daily_edition"]["body"] == mail.call_args.args[1]
-    assert second["daily_edition"]["plans"] == [due, future]
+    assert second["daily_edition"]["plans"] == plans
 
 
 def test_model_silence_on_the_partial_edition_sends_one_notice_a_day(home):

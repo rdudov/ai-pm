@@ -98,7 +98,9 @@ class DailyStandupRendering(unittest.TestCase):
         completed = mock.Mock(returncode=0, stdout=__import__("json").dumps(SAMPLE), stderr="")
         with mock.patch.object(daily.subprocess, "run", return_value=completed) as run:
             daily.compose({"plan": "plan"}, "2026-08-15")
+        run.assert_called_once()
         self.assertEqual(run.call_args.args[0][1:3], ["--entry", "print"])
+        self.assertEqual(run.call_args.kwargs["input"].count(daily.SCHEDULED_STEPS), 1)
 
     def test_thread_dry_run_cannot_call_the_daily_sender(self):
         source = Path(thread_tick.__file__).read_text(encoding="utf-8")
