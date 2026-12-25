@@ -167,11 +167,11 @@ def cleanup_sections(data: dict) -> dict:
                 "ask": [(ask_line(x), x.get("product")) for x in items["ask"]],
                 "resolved": [],
                 "contradictions": [(ends_sentence(x["what"]), x) for x in items["contradictions"]]}
-    sections = {"closed": [(ends_sentence(text), row.get("product"))
-                            for row, text in zip(items["closed"], review["closed"], strict=True)],
+    sections = {"closed": [(ends_sentence(update["text"]), row.get("product"))
+                            for row, update in zip(items["closed"], review["closed"], strict=True)],
                 "ask": [], "resolved": [],
-                "contradictions": [(ends_sentence(text), row)
-                                    for row, text in zip(items["contradictions"], review["contradictions"], strict=True)]}
+                "contradictions": [(ends_sentence(update["text"]), row)
+                                    for row, update in zip(items["contradictions"], review["contradictions"], strict=True)]}
     for row, update in zip(items["ask"], review["ask"], strict=True):
         key = "resolved" if update["resolved"] else "ask"
         sections[key].append((ends_sentence(update["text"]), row.get("product")))
@@ -188,7 +188,7 @@ def overdue_promises(data: dict, at: datetime | None) -> list[str]:
     plans = [f"{row['product']} — {row['deadline']}" for row in data["plans"] if deadline_passed(row, at)]
     if not data.get("quiet"):
         plans += [f"{row.get('label', row['id'])} — {row['deadline']}"
-                  for row in data["outcomes"] if row["status"] == "перенесено" and deadline_passed(row, at)]
+                  for row in data.get("outcomes", []) if row["status"] == "перенесено" and deadline_passed(row, at)]
     return plans
 
 

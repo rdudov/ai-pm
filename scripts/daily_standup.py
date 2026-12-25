@@ -401,13 +401,14 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 pending_cleanup содержит итог отдельной уборки, а at — время последней уборки.
 Сверь каждую запись с текущим планом и более поздними подтверждёнными фактами, которые
 используешь для строк письма. Для каждого массива items верни в cleanup_review столько же
-записей в том же порядке. В closed дай короткую строку: что закрыла уборка и что известно
-сейчас, особенно при частичном изменении или новом результате. В contradictions дай строку:
+записей в том же порядке. У каждой записи поля index (позиция исходной записи в её
+массиве, начиная с нуля) и text. В closed напиши, что закрыла уборка и что известно
+сейчас, особенно при частичном изменении или новом результате. В contradictions напиши,
 в чём тогда было расхождение и действует ли оно сейчас. Исторический факт сохраняй один раз,
 с актуальными оговорками. Если закрытие и противоречие относятся к одной записи, назови в
 закрытии действие и его итог, а в противоречии — исходное расхождение, не повторяя итог.
 Если новых подтверждений нет, обозначь, на какой момент известен факт.
-Для ask верни {{"text":"текущий вопрос или чем он решился","resolved":false}}.
+Для ask добавь к index и text поле resolved.
 resolved=true только когда решение подтверждено и вопрос больше не нужен; в text кратко
 назови это решение. Иначе сохрани выбор и уточни остающуюся часть вопроса. Активный вопрос
 уборки показывается в её блоке, не повторяй его в questions или actions.
@@ -692,12 +693,12 @@ def check_delivery_fields(value: dict, packet: dict) -> dict:
     for key, rows in review.items():
         if not isinstance(rows, list) or len(rows) != len(items[key]):
             raise ValueError(f"Сверка уборки должна покрыть все записи {key} по порядку")
-        for row in rows:
-            if key == "ask":
-                if not isinstance(row, dict) or type(row.get("resolved")) is not bool:
-                    raise ValueError("Для вопроса уборки нужен признак resolved")
-                row = row.get("text")
-            bounded(row, 300)
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict) or type(row.get("index")) is not int or row["index"] != index:
+                raise ValueError(f"В сверке уборки {key} требуется исходная позиция index={index}")
+            if key == "ask" and type(row.get("resolved")) is not bool:
+                raise ValueError("Для вопроса уборки нужен признак resolved")
+            bounded(row.get("text"), 300)
 
     prior = (packet.get("previous_editions") or [{}])[-1].get("plans", [])
     timed = value["plans"] + [row for row in value["outcomes"] if row["status"] == "перенесено"]
@@ -1229,7 +1230,7 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
     delivery = deliver_edition(moment, edition, clock=clock)
     if (delivery.get("code") == "CleanupChanged" and not force and clock() >= compose_until - MIN_COMPOSE
             and clock() + timedelta(seconds=thread_tick.LETTER_TIMEOUT) <= moment + TICK_LIMIT):
-        return send_partial(moment, day, event_id, start, delivery, carried)
+        return send_partial(moment, day, event_id, start, delivery, carried, clock=clock)
     return delivery
 
 
@@ -1237,7 +1238,7 @@ def deliver_edition(moment: datetime, edition: dict, *, clock: Callable[[], date
     import thread_tick
     clock = clock or tick_clock(moment)
 
-    def prepare(entry: dict):
+    def prepare(entry: dict, _body: str):
         saved = edition["daily_edition"]
         data = saved["composition"]
         basis = cleanup_snapshot(entry)
@@ -1285,7 +1286,7 @@ def send_held_or_partial(moment: datetime, day: date, event_id: str, start: date
         if delivery.get("code") != "CleanupChanged":
             return delivery
         failure = delivery
-    return send_partial(moment, day, event_id, start, failure, carried)
+    return send_partial(moment, day, event_id, start, failure, carried, clock=clock)
 
 
 def owner_exclusions() -> dict[str, str]:
@@ -1306,7 +1307,8 @@ GAP_CAUSES = {
 
 
 def send_partial(moment: datetime, day: date, event_id: str, start: datetime | None,
-                 failure: dict | None, carried_tasks: dict[str, str] | None = None) -> dict:
+                 failure: dict | None, carried_tasks: dict[str, str] | None = None,
+                 *, clock: Callable[[], datetime]) -> dict:
     """The available part of the edition by the deadline, with the gap named.
 
     The model writes it from these facts under the common style text
@@ -1338,8 +1340,8 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
         "когда_продакт_вернётся": (f"итоги этих суток войдут в оперативку {next_day:%d.%m}: её сверка начнётся с "
                                    f"{start.astimezone(DAY_ZONE):%d.%m %H:%M} МСК" if start else
                                    f"итоги этих суток войдут в оперативку {next_day:%d.%m}"),
-        "обещания_прежнего_выпуска": [{**{key: row.get(key) for key in ("product", "action", "result")},
-                                      "deadline": standup_letter.deadline_text(row, moment)} for row in carried],
+        "обещания_прежнего_выпуска": [{key: row.get(key) for key in ("product", "action", "result", "deadline")}
+                                     for row in carried],
     }
     try:
         # The owner's standing exclusions live in each product's «Не делаем»;
@@ -1380,17 +1382,25 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
     composition = {"partial": True, "gap": facts, "plans": carried,
                    "carried": carried_tasks or {},
                    "uncovered_since": start.isoformat() if start else None}
+    edition = {"composition": composition, "plans": carried,
+               "previous_event_id": editions[-1]["event_id"] if editions else None}
+
+    def prepare(_entry: dict, body: str):
+        if overdue := standup_letter.overdue_promises(composition, clock()):
+            body += "\n\nСроки прошли к отправке\n" + "\n".join(f"- {item}" for item in overdue)
+        return body, None, {**edition, "body": body}
+
     delivery = thread_tick.written_letter(
         "portfolio", "daily",
         f"оперативка за {day:%d.%m} к сроку 10:30 собрана не целиком; это выпуск с тем, "
         "что есть, и строкой о том, чего не хватает, что это меняет и когда продакт вернётся с остальным; "
         "обещания_прежнего_выпуска — обещания на сверку: сохрани их сроки, без новых сроков и выводов "
-        "об исполнении. Время назови назначенным в прежнем выпуске, без обещания будущего исполнения; "
+        "об исполнении. Время назови назначенным в прежнем выпуске, без обещания будущего исполнения. "
+        "Отметку о прошедшем сроке программа добавит по часам отправки; "
         "следы суток — по направлениям, если они даны; не_делаем_по_продуктам — указания владельца, "
         "чего не писать в оперативке: соблюдай их и в пересказе следов. " + TRADES_STAY_OUT,
         facts, moment, event_id=event_id, selected_by="daily_partial",
-        daily_edition={"composition": composition, "plans": carried,
-                       "previous_event_id": editions[-1]["event_id"] if editions else None})
+        daily_edition=edition, prepare_daily=prepare)
     if delivery.get("action") != "send":
         return record_failure(moment, "partial", delivery.get("reason", "неполный выпуск не ушёл"))
     delivery = {**delivery, "partial": True}

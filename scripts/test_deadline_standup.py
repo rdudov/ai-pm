@@ -31,6 +31,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(tick, "MAIL_PYTHON", Path(__file__))
     monkeypatch.setattr(daily.regular_jobs, "collect", lambda moment: [])
     monkeypatch.setattr(daily, "wake_health", lambda: [])
+    monkeypatch.setattr(daily, "repository_commits", lambda start, end: [])
+    monkeypatch.setattr(daily, "changed_tasks", lambda start, end: [])
     with outbound.Ledger() as ledger:
         outbound.remember_delivery(
             ledger.thread("portfolio"), event_id="daily:2026-12-21", subject="Оперативка 21.12",
@@ -133,6 +135,41 @@ def test_late_failure_falls_through_to_the_partial_edition(home):
         result = quiet(lambda: daily.maybe_send(CUT + timedelta(hours=2)))
     assert result["action"] == "send" and result["partial"]
     assert "сверка не успела собраться к сроку" in model.call_args.args[0]
+
+
+def test_partial_deadline_crossed_during_composition_is_visible_on_retry(home):
+    moment = CUT + timedelta(hours=2, minutes=20)
+    due = {**PLAN, "deadline": "В 10:21 МСК", "due_at": "2026-12-22T10:21:00+03:00"}
+    future = {**PLAN, "id": PLAN["id"] + "-2", "deadline": "В 10:40 МСК",
+              "due_at": "2026-12-22T07:40:00Z"}
+    with outbound.Ledger() as ledger:
+        ledger.thread("portfolio")["daily_editions"][-1]["plans"] = [due, future]
+    current_time = [moment]
+
+    def compose(request):
+        facts = json.loads(request.split("\n\n", 1)[1])
+        assert [row["deadline"] for row in facts["обещания_прежнего_выпуска"]] == [
+            due["deadline"], future["deadline"]]
+        current_time[0] += timedelta(minutes=1)
+        return subprocess.CompletedProcess([], 0, json.dumps(LETTER), "")
+
+    with mock.patch.object(daily, "tick_clock", return_value=lambda: current_time[0]), \
+            mock.patch.object(tick, "ask_for_letter", side_effect=compose) as model, \
+            mock.patch.object(tick, "send_mail", side_effect=[None, "receipt-test"]) as mail:
+        first = quiet(lambda: daily.maybe_send(moment))
+        assert first["action"] == "fail" and first["stage"] == "partial"
+        with outbound.Ledger() as ledger:
+            assert not outbound.event_delivered(ledger.thread("portfolio"), f"daily:{DAY}")
+        second = quiet(lambda: daily.maybe_send(moment))
+    assert second["action"] == "send" and second["partial"]
+    assert model.call_count == mail.call_count == 2
+    for send in mail.call_args_list:
+        body = send.args[1]
+        assert body.startswith(LETTER["body"])
+        assert "Сроки прошли к отправке" in body
+        assert due["deadline"] in body and future["deadline"] not in body
+    assert second["daily_edition"]["body"] == mail.call_args.args[1]
+    assert second["daily_edition"]["plans"] == [due, future]
 
 
 def test_model_silence_on_the_partial_edition_sends_one_notice_a_day(home):
@@ -337,6 +374,94 @@ def test_held_edition_goes_at_the_deadline_instead_of_a_partial_one(home):
     model.assert_not_called()
     assert result["action"] == "send" and not result.get("partial")
     assert "Не сверено" in mail.call_args.args[1]
+
+
+@pytest.mark.parametrize("change", ["new rows", "legacy timestamp", "none"])
+def test_held_cleanup_is_compared_again_and_cleared_only_when_receipted(home, change):
+    pending = {"closed": [{"what": "Индекс", "why": "Собран"}], "ask": [], "contradictions": []}
+    old_stamp = (CUT - timedelta(days=1)).isoformat()
+    with outbound.Ledger() as ledger:
+        entry = ledger.thread("portfolio")
+        entry.update(daily_cleanup_pending=pending, daily_cleanup={"at": old_stamp, "done": True})
+    data = composed(gap=True)
+    data["cleanup_review"] = {"closed": [{"index": 0, "text": "Индекс готов."}],
+                              "ask": [], "contradictions": []}
+    with contextlib.ExitStack() as stack:
+        for patch in composing(data):
+            stack.enter_context(patch)
+        mail = stack.enter_context(mock.patch.object(tick, "send_mail"))
+        assert quiet(lambda: daily.maybe_send(CUT))["code"] == "TemporaryGap"
+        mail.assert_not_called()
+    with outbound.Ledger() as ledger:
+        entry = ledger.thread("portfolio")
+        held = entry["daily_held"]["daily_edition"]["composition"]
+        assert held["cleanup_at"] == "2026-12-21T08:00:00+03:00"
+        assert "daily_cleanup_pending_at" not in entry
+        if change == "new rows":
+            pending = {**pending, "closed": pending["closed"] + [{"what": "Архив", "why": "Собран"}]}
+            entry.update(daily_cleanup_pending=pending, daily_cleanup_pending_at=CUT.isoformat())
+        elif change == "legacy timestamp":
+            entry["daily_cleanup"] = {"at": CUT.isoformat(), "error": "SourceUnavailable"}
+    moment = CUT + timedelta(hours=2, minutes=20)
+    with mock.patch.object(tick, "ask_for_letter", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(LETTER), "")) as model, \
+            mock.patch.object(tick, "send_mail", side_effect=[None, "receipt-test"]) as mail:
+        assert quiet(lambda: daily.maybe_send(moment))["action"] == "fail"
+        with outbound.Ledger() as ledger:
+            entry = ledger.thread("portfolio")
+            assert entry["daily_cleanup_pending"] == pending
+            assert not outbound.event_delivered(entry, f"daily:{DAY}")
+        result = quiet(lambda: daily.maybe_send(moment))
+    assert result["action"] == "send"
+    assert mail.call_count == 2
+    with outbound.Ledger() as ledger:
+        entry = ledger.thread("portfolio")
+        if change == "none":
+            model.assert_not_called()
+            assert not result.get("partial")
+            assert "Индекс готов." in mail.call_args.args[1]
+            assert "daily_cleanup_pending" not in entry
+        else:
+            assert model.call_count == 2 and result["partial"]
+            assert all("raw_message" not in send.kwargs for send in mail.call_args_list)
+            attempts = [json.loads(line) for line in ledger.journal_path.read_text().splitlines()]
+            assert [row["code"] for row in attempts
+                    if row.get("event_id") == f"daily:{DAY}" and row.get("code") == "CleanupChanged"] == [
+                "CleanupChanged", "CleanupChanged"]
+            assert entry["daily_cleanup_pending"] == pending
+            assert result["daily_edition"]["plans"] == [PLAN]
+
+
+def test_full_edition_falls_back_when_cleanup_changes_during_the_last_attempt(home):
+    moment = CUT + timedelta(hours=2)
+    current_time = [moment]
+    pending = {"closed": [{"what": "Индекс", "why": "Собран"}], "ask": [], "contradictions": []}
+
+    def compose(packet, day, **options):
+        assert packet["pending_cleanup"] == {"items": daily.EMPTY_CLEANUP, "at": None}
+        with outbound.Ledger() as ledger:
+            ledger.thread("portfolio").update(daily_cleanup_pending=pending,
+                                              daily_cleanup_pending_at=moment.isoformat())
+        current_time[0] += timedelta(minutes=15)
+        return composed(gap=False)
+
+    with contextlib.ExitStack() as stack:
+        for patch in composing(composed(gap=False))[:-1]:
+            stack.enter_context(patch)
+        stack.enter_context(mock.patch.object(daily, "compose", side_effect=compose))
+        stack.enter_context(mock.patch.object(daily, "tick_clock", return_value=lambda: current_time[0]))
+        model = stack.enter_context(mock.patch.object(tick, "ask_for_letter", return_value=subprocess.CompletedProcess(
+            [], 0, json.dumps(LETTER), "")))
+        mail = stack.enter_context(mock.patch.object(tick, "send_mail", return_value="receipt-test"))
+        result = quiet(lambda: daily.maybe_send(moment))
+    assert result["action"] == "send" and result.get("partial") is True
+    model.assert_called_once()
+    mail.assert_called_once()
+    assert mail.call_args.args[1] == LETTER["body"]
+    with outbound.Ledger() as ledger:
+        assert ledger.thread("portfolio")["daily_cleanup_pending"] == pending
+        refusals = [json.loads(line) for line in ledger.journal_path.read_text().splitlines()]
+    assert any(row.get("code") == "CleanupChanged" and row.get("delivered") is None for row in refusals)
 
 
 def test_undated_result_is_marked_in_the_attachment():

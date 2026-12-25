@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from email import policy
 from email.parser import BytesParser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import contextlib
 import io
 import subprocess
@@ -13,6 +13,7 @@ from unittest import mock
 
 import daily_standup as daily
 import outbound
+import pytest
 import thread_tick
 
 
@@ -62,6 +63,29 @@ SAMPLE = letter({
     "questions": [{"question": "Удалять архив?", "recommendation": "Сохранить копию.",
                    "tradeoff": "Место против обратимости."}],
 })
+
+
+@pytest.mark.parametrize("broken", ["missing", "reordered", "missing_resolved", "nonboolean_resolved"])
+def test_cleanup_review_requires_every_item_in_order_and_a_boolean_resolution(broken):
+    items = {"closed": [{"what": "Индекс"}, {"what": "Архив"}],
+             "ask": [{"what": "Документация"}], "contradictions": []}
+    review = {"closed": [{"index": 0, "text": "Индекс собран."},
+                         {"index": 1, "text": "Архив собран."}],
+              "ask": [{"index": 0, "text": "Выбрать формат?", "resolved": False}],
+              "contradictions": []}
+    value = {"cleanup_review": review, "plans": [], "outcomes": [], "quiet": False}
+    packet = {"pending_cleanup": {"items": items}}
+    assert daily.check_delivery_fields(value, packet) == value
+    if broken == "missing":
+        review["closed"].pop()
+    elif broken == "reordered":
+        review["closed"].reverse()
+    elif broken == "missing_resolved":
+        review["ask"][0].pop("resolved")
+    else:
+        review["ask"][0]["resolved"] = 1
+    with pytest.raises(ValueError):
+        daily.check_delivery_fields(value, packet)
 
 
 class DailyStandupRendering(unittest.TestCase):
@@ -134,6 +158,60 @@ class DailyStandupRendering(unittest.TestCase):
         self.assertEqual(attachment.get_content_type(), "text/html")
         self.assertIn("Все работы — Макс", attachment.get_content())
 
+    def test_deadlines_in_delivered_mime_use_send_time_and_compare_offsets(self):
+        ahead = "К 11:15 МСК"
+        due = "К 11:00 МСК"
+        data = letter({**SAMPLE, "rows": [{**SAMPLE["rows"][0], "plan_indexes": [0, 1]}],
+                       "plans": [{**SAMPLE["plans"][0], "deadline": due, "due_at": "2026-03-06T11:00:00+03:00"},
+                                 {**SAMPLE["plans"][0], "deadline": ahead, "due_at": "2026-03-06T07:15:00-01:00"}]})
+        edition = {"event_id": "daily:2026-03-06", "subject": "Сводка",
+                   "daily_edition": {"composition": data, "plans": data["plans"]}}
+        at = datetime(2026, 3, 6, 8, tzinfo=timezone.utc)
+        with mock.patch.object(thread_tick, "send_mail", side_effect=[None, "receipt-test"]) as mail:
+            self.assertEqual(daily.deliver_edition(at - timedelta(seconds=1), edition,
+                                                  clock=lambda: at - timedelta(seconds=1))["action"], "fail")
+            self.assertNotIn("Сроки прошли к отправке", mail.call_args.args[1])
+            self.assertEqual(daily.deliver_edition(at - timedelta(seconds=1), edition,
+                                                  clock=lambda: at)["action"], "send")
+        message = BytesParser(policy=policy.default).parsebytes(mail.call_args.kwargs["raw_message"])
+        for kind in ("plain", "html"):
+            body = message.get_body((kind,)).get_content()
+            self.assertIn("Сроки прошли к отправке", body)
+            self.assertIn(due, body)
+            self.assertNotIn(ahead, body)
+        [attachment] = message.iter_attachments()
+        self.assertIn(f"{due} (срок прошёл)", attachment.get_content())
+        self.assertIn(ahead, attachment.get_content())
+        self.assertNotIn(f"{ahead} (срок прошёл)", attachment.get_content())
+
+    def test_cleanup_questions_show_only_current_requests_in_all_mime_parts(self):
+        data = letter({"quiet": False, "plans": [], "outcomes": [],
+                       "cleanup": {"closed": [], "contradictions": [],
+                                   "ask": [{"what": "Архив", "question": "Как хранить?"},
+                                           {"what": "Справка", "question": "Как назвать?"}]},
+                       "cleanup_at": "2026-03-05T10:00:00+03:00",
+                       "cleanup_review": {"closed": [], "contradictions": [],
+                                          "ask": [{"index": 0, "text": "Архив согласован.", "resolved": True},
+                                                  {"index": 1, "text": "Как назвать справку?", "resolved": False}]}})
+        with outbound.Ledger() as ledger:
+            ledger.thread("portfolio").update(daily_cleanup_pending=data["cleanup"],
+                                              daily_cleanup_pending_at=data["cleanup_at"])
+        edition = {"event_id": "daily:2026-03-06", "subject": "Сводка",
+                   "daily_edition": {"composition": data, "plans": []}}
+        at = datetime(2026, 3, 6, 7, tzinfo=timezone.utc)
+        with mock.patch.object(thread_tick, "send_mail", return_value="receipt-test") as mail:
+            self.assertEqual(daily.deliver_edition(at, edition)["action"], "send")
+        message = BytesParser(policy=policy.default).parsebytes(mail.call_args.kwargs["raw_message"])
+        for part in (message.get_body(("plain",)), message.get_body(("html",)), *message.iter_attachments()):
+            with self.subTest(part=part.get_content_type()):
+                body = part.get_content()
+                self.assertIn("Вопрос решён", body)
+                self.assertIn("Нужен ваш ответ", body)
+                self.assertEqual(body.count("Архив согласован."), 1)
+                self.assertEqual(body.count("Как назвать справку?"), 1)
+                self.assertIn("05.03.2026 в 10:00 МСК", body)
+                self.assertNotIn("Как хранить?", body)
+
     def test_backlog_packet_shows_the_window_changes_and_earlier_questions(self):
         with tempfile.TemporaryDirectory() as home:
             backlog = Path(home) / "backlog"
@@ -191,14 +269,26 @@ class DailyStandupRendering(unittest.TestCase):
             at_text = daily.cleanup_snapshot(entry)["at"]
         composition = letter({"quiet": False, "plans": [], "outcomes": []})
         composition.update(cleanup=found, cleanup_at=at_text, cleanup_review={
-            "closed": ["Сверка маржи завершена."], "ask": [], "contradictions": []})
+            "closed": [{"index": 0, "text": "Сверка маржи завершена."}], "ask": [], "contradictions": []})
         edition = {"event_id": "daily:2026-12-23", "subject": "s",
                    "daily_edition": {"composition": composition, "plans": [], "previous_event_id": None}}
-        with mock.patch.object(thread_tick, "send_mail", return_value="mail-23"):
-            self.assertEqual(daily.deliver_edition(datetime(2026, 12, 23, 5, tzinfo=timezone.utc),
-                                                  edition)["action"], "send")
+        send_at = datetime(2026, 12, 23, 5, tzinfo=timezone.utc)
+        with mock.patch.object(thread_tick, "send_mail", side_effect=[None, "mail-23"]) as mail:
+            self.assertEqual(daily.deliver_edition(send_at, edition)["action"], "fail")
+            with outbound.Ledger() as ledger:
+                entry = ledger.thread("portfolio")
+                self.assertEqual(daily.cleanup_snapshot(entry), {"items": found, "at": at_text})
+                self.assertEqual(len(entry["daily_editions"]), 1)
+                self.assertFalse(outbound.event_delivered(entry, edition["event_id"]))
+            self.assertEqual(daily.deliver_edition(send_at, edition)["action"], "send")
+            self.assertEqual(daily.deliver_edition(send_at, edition)["action"], "drop")
+            self.assertEqual(mail.call_count, 2)
         with outbound.Ledger() as ledger:
-            self.assertNotIn("daily_cleanup_pending", ledger.thread("portfolio"))
+            entry = ledger.thread("portfolio")
+            self.assertNotIn("daily_cleanup_pending", entry)
+            self.assertNotIn("daily_cleanup_pending_at", entry)
+            self.assertEqual(entry["daily_editions"][-1]["composition"]["cleanup"], found)
+            self.assertEqual(entry["daily_editions"][-1]["message_id"], "mail-23")
 
     def test_backlog_cleanup_failure_is_retried_a_bounded_number_of_times_and_never_mails(self):
         with outbound.Ledger() as ledger:
@@ -309,7 +399,7 @@ class DailyStandupRendering(unittest.TestCase):
                     mock.patch.object(thread_tick, "MAIL_PYTHON", Path(__file__)), \
                     mock.patch.object(thread_tick, "deliver", return_value={"action": "send"}) as deliver:
                 self.assertEqual(daily.maybe_send(at)["action"], "send")
-            plain, raw, _ = deliver.call_args.kwargs["prepare_daily"]({})
+            plain, raw, _ = deliver.call_args.kwargs["prepare_daily"]({}, "")
             self.assertIn(reason, str(compose.call_args.args[0]["wake_health"]))
             self.assertNotIn(reason, plain)
             self.assertIn("Фоновые проверки не проснулись", plain.split("Отклонения")[1])
@@ -374,7 +464,7 @@ class DailyStandupRendering(unittest.TestCase):
                     mock.patch.object(thread_tick, "deliver", return_value={"action": "send"}) as deliver:
                 for day in (15, 16):
                     daily.maybe_send(datetime(2026, 11, day, 10, tzinfo=timezone.utc), force=True)
-                    plain, _, _ = deliver.call_args.kwargs["prepare_daily"]({})
+                    plain, _, _ = deliver.call_args.kwargs["prepare_daily"]({}, "")
                     self.assertNotIn("фонов", plain.split("Отклонения")[0])
                     self.assertIn("Фоновые проверки не проснулись", plain.split("Отклонения")[1])
 
@@ -407,7 +497,7 @@ class DailyStandupRendering(unittest.TestCase):
                             mock.patch.object(thread_tick, "deliver", return_value={"action": "send"}) as deliver:
                         self.assertEqual(daily.maybe_send(datetime(2026, 11, 16, 10, tzinfo=timezone.utc))["action"], "send")
                     deliver.assert_called_once()
-                    body, raw, _ = deliver.call_args.kwargs["prepare_daily"]({})
+                    body, raw, _ = deliver.call_args.kwargs["prepare_daily"]({}, "")
                     message = BytesParser(policy=policy.default).parsebytes(raw)
                     plain = message.get_body(preferencelist=("plain",)).get_content().strip()
                     html = message.get_body(preferencelist=("html",)).get_content()

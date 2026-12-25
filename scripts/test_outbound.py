@@ -139,7 +139,7 @@ class FailedWakeStaysInTheServiceJournal(unittest.TestCase):
                         mock.patch.object(tick, "MAIL_PYTHON", Path(__file__)), \
                         mock.patch.object(tick, "deliver", return_value={"action": "send"}) as deliver:
                     self.assertEqual(daily.maybe_send(AT, force=True)["action"], "send")
-                _, raw, _ = deliver.call_args.kwargs["prepare_daily"]({})
+                _, raw, _ = deliver.call_args.kwargs["prepare_daily"]({}, "")
                 message = BytesParser(policy=policy.default).parsebytes(raw)
                 for kind in ("plain", "html"):
                     body = message.get_body(preferencelist=(kind,)).get_content()

@@ -891,14 +891,14 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
             event_aliases: list[str] | None = None,
             selected_by: str = "delivery_door",
             daily_edition: dict | None = None,
-            prepare_daily: Callable[[dict], tuple[str, bytes, dict] | None] | None = None) -> dict:
+            prepare_daily: Callable[[dict, str], tuple[str, bytes | None, dict] | None] | None = None) -> dict:
     """Send one already-routed Gmail message and receipt its exact event."""
     if prepare_daily is not None and daily_edition is None:
         raise ValueError("Preparing a daily letter requires its edition")
     if daily_edition is not None and kind != "daily":
         raise ValueError("Only daily delivery can persist a daily edition")
     if prepare_daily is None and daily_edition is not None and "body" not in daily_edition:
-        # A letter the model wrote (the partial standup) keeps the text it sent.
+        # Already prepared daily letters keep the text they send.
         daily_edition = {**daily_edition, "body": body}
     if (kind == "reply") != bool(reply_to_message_id):
         raise ValueError("kind='reply' and reply_to_message_id must be supplied together")
@@ -942,7 +942,7 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
                 reason = "Предыдущая оперативка изменилась во время составления; повторить сборку"
         cleanup_changed = False
         if action == "send" and prepare_daily is not None:
-            prepared = prepare_daily(entry)
+            prepared = prepare_daily(entry, body)
             if prepared is None:
                 action = "fail"
                 reason = "За время сборки изменилась ожидающая уборка или она ещё не сверена"
@@ -964,7 +964,7 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
                 outbound.remember_delivery(
                     entry, event_id=event_id, subject=subject, body=body,
                     kind=kind, now=moment, message_id=message_id, daily_edition=daily_edition)
-                if prepare_daily is not None and any(daily_edition["composition"]["cleanup"].values()):
+                if prepare_daily is not None and any(daily_edition["composition"].get("cleanup", {}).values()):
                     entry.pop("daily_cleanup_pending", None)
                     entry.pop("daily_cleanup_pending_at", None)
                 outbound.remember_event_aliases(
