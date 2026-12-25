@@ -67,6 +67,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -889,11 +890,14 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
             event_id: str | None = None,
             event_aliases: list[str] | None = None,
             selected_by: str = "delivery_door",
-            daily_edition: dict | None = None) -> dict:
+            daily_edition: dict | None = None,
+            prepare_daily: Callable[[dict], tuple[str, bytes, dict] | None] | None = None) -> dict:
     """Send one already-routed Gmail message and receipt its exact event."""
+    if prepare_daily is not None and daily_edition is None:
+        raise ValueError("Preparing a daily letter requires its edition")
     if daily_edition is not None and kind != "daily":
         raise ValueError("Only daily delivery can persist a daily edition")
-    if daily_edition is not None and "body" not in daily_edition:
+    if prepare_daily is None and daily_edition is not None and "body" not in daily_edition:
         # A letter the model wrote (the partial standup) keeps the text it sent.
         daily_edition = {**daily_edition, "body": body}
     if (kind == "reply") != bool(reply_to_message_id):
@@ -936,6 +940,15 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
             if daily_edition.get("previous_event_id") != prior_id:
                 action = "fail"
                 reason = "Предыдущая оперативка изменилась во время составления; повторить сборку"
+        cleanup_changed = False
+        if action == "send" and prepare_daily is not None:
+            prepared = prepare_daily(entry)
+            if prepared is None:
+                action = "fail"
+                reason = "За время сборки изменилась ожидающая уборка или она ещё не сверена"
+                cleanup_changed = True
+            else:
+                body, raw_message, daily_edition = prepared
         if action == "send":
             mail_options = {"reply_to_message_id": reply_to_message_id,
                             "attachments": attachments}
@@ -951,6 +964,9 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
                 outbound.remember_delivery(
                     entry, event_id=event_id, subject=subject, body=body,
                     kind=kind, now=moment, message_id=message_id, daily_edition=daily_edition)
+                if prepare_daily is not None and any(daily_edition["composition"]["cleanup"].values()):
+                    entry.pop("daily_cleanup_pending", None)
+                    entry.pop("daily_cleanup_pending_at", None)
                 outbound.remember_event_aliases(
                     entry, [alias for alias in (event_aliases or []) + attachment_aliases
                             if alias != event_id],
@@ -969,6 +985,8 @@ def deliver(thread: str, kind: str, subject: str, body: str, moment: datetime,
             # `at` is the moment the attempt began; the standup deadline is
             # judged by the letter's own time.
             record["sent_at"] = datetime.now(timezone.utc).isoformat()
+        if cleanup_changed:
+            record["code"] = "CleanupChanged"
         if daily_edition is not None and action == "send":
             record["daily_edition"] = entry["daily_editions"][-1]
         if event_aliases:

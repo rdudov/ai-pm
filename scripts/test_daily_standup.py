@@ -57,7 +57,7 @@ SAMPLE = letter({
     "rows": [{"work": "Companion", "outcome_ids": [], "plan_indexes": [0]}],
     "intro": "Доброе утро. Продолжаю прежний план.", "outcomes": [],
     "plans": [{"product": "Companion", "action": "Закончить выравнивание.",
-               "result": "Один понятный отчёт.", "deadline": "Сегодня к 12:00 МСК"}],
+               "result": "Один понятный отчёт.", "deadline": "Сегодня к 12:00 МСК", "due_at": None}],
     "extras": ["Получено дополнительное заключение."], "removed": [],
     "questions": [{"question": "Удалять архив?", "recommendation": "Сохранить копию.",
                    "tradeoff": "Место против обратимости."}],
@@ -186,11 +186,17 @@ class DailyStandupRendering(unittest.TestCase):
         model.assert_called_once()
         self.assertEqual(model.call_args.args[0][1:3], ["--entry", "print"])
         with outbound.Ledger() as ledger:
-            self.assertEqual(ledger.thread("portfolio")["daily_cleanup_pending"], found)
-        edition = {"event_id": "daily:2026-12-23", "subject": "s", "plain": "p", "html": "h",
-                   "daily_edition": {"composition": {"cleanup": found}}}
-        with mock.patch.object(thread_tick, "deliver", return_value={"action": "send"}):
-            daily.deliver_edition(datetime(2026, 12, 23, 5, tzinfo=timezone.utc), edition)
+            entry = ledger.thread("portfolio")
+            self.assertEqual(entry["daily_cleanup_pending"], found)
+            at_text = daily.cleanup_snapshot(entry)["at"]
+        composition = letter({"quiet": False, "plans": [], "outcomes": []})
+        composition.update(cleanup=found, cleanup_at=at_text, cleanup_review={
+            "closed": ["Сверка маржи завершена."], "ask": [], "contradictions": []})
+        edition = {"event_id": "daily:2026-12-23", "subject": "s",
+                   "daily_edition": {"composition": composition, "plans": [], "previous_event_id": None}}
+        with mock.patch.object(thread_tick, "send_mail", return_value="mail-23"):
+            self.assertEqual(daily.deliver_edition(datetime(2026, 12, 23, 5, tzinfo=timezone.utc),
+                                                  edition)["action"], "send")
         with outbound.Ledger() as ledger:
             self.assertNotIn("daily_cleanup_pending", ledger.thread("portfolio"))
 
@@ -303,11 +309,11 @@ class DailyStandupRendering(unittest.TestCase):
                     mock.patch.object(thread_tick, "MAIL_PYTHON", Path(__file__)), \
                     mock.patch.object(thread_tick, "deliver", return_value={"action": "send"}) as deliver:
                 self.assertEqual(daily.maybe_send(at)["action"], "send")
-            plain = deliver.call_args.args[3]
+            plain, raw, _ = deliver.call_args.kwargs["prepare_daily"]({})
             self.assertIn(reason, str(compose.call_args.args[0]["wake_health"]))
             self.assertNotIn(reason, plain)
             self.assertIn("Фоновые проверки не проснулись", plain.split("Отклонения")[1])
-            message = BytesParser(policy=policy.default).parsebytes(deliver.call_args.kwargs["raw_message"])
+            message = BytesParser(policy=policy.default).parsebytes(raw)
             html = message.get_body(preferencelist=("html",)).get_content()
             self.assertNotIn(reason, html)
             self.assertIn("Фоновые проверки не проснулись", html)
@@ -368,7 +374,7 @@ class DailyStandupRendering(unittest.TestCase):
                     mock.patch.object(thread_tick, "deliver", return_value={"action": "send"}) as deliver:
                 for day in (15, 16):
                     daily.maybe_send(datetime(2026, 11, day, 10, tzinfo=timezone.utc), force=True)
-                    plain = deliver.call_args.args[3]
+                    plain, _, _ = deliver.call_args.kwargs["prepare_daily"]({})
                     self.assertNotIn("фонов", plain.split("Отклонения")[0])
                     self.assertIn("Фоновые проверки не проснулись", plain.split("Отклонения")[1])
 
@@ -401,10 +407,11 @@ class DailyStandupRendering(unittest.TestCase):
                             mock.patch.object(thread_tick, "deliver", return_value={"action": "send"}) as deliver:
                         self.assertEqual(daily.maybe_send(datetime(2026, 11, 16, 10, tzinfo=timezone.utc))["action"], "send")
                     deliver.assert_called_once()
-                    message = BytesParser(policy=policy.default).parsebytes(deliver.call_args.kwargs["raw_message"])
+                    body, raw, _ = deliver.call_args.kwargs["prepare_daily"]({})
+                    message = BytesParser(policy=policy.default).parsebytes(raw)
                     plain = message.get_body(preferencelist=("plain",)).get_content().strip()
                     html = message.get_body(preferencelist=("html",)).get_content()
-                    self.assertEqual(plain, deliver.call_args.args[3])
+                    self.assertEqual(plain, body)
                     for body in (plain, html):
                         self.assertIn("Без изменений. В работе 1, вопросов нет.", body)
                         self.assertEqual(body.count(warning), int(unhealthy))

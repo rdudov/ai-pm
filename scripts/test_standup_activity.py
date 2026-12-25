@@ -418,7 +418,7 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     editions = [{'event_id':'daily:2026-12-14', 'plans':previous, 'body':'Previous edition'}]
     value['outcomes'] = [{'id':p['id'], 'status':'получилось', 'detail':'Проверка завершена.'} for p in previous]
     for i in range(5): value['rows'][i]['outcome_ids'] = [previous[i]['id']]
-    value['plans'] = [{'product':'Следующая проверка', 'action':'Проверить иной вариант', 'result':'Сравнение', 'deadline':'Завтра'}]
+    value['plans'] = [{'product':'Следующая проверка', 'action':'Проверить иной вариант', 'result':'Сравнение', 'deadline':'Завтра', 'due_at':None}]
     value['rows'][0]['plan_indexes'] = [0]
     # The unreadable regular job is news the composer must tell in its words.
     value['deviations'] = [{'text': 'Журнал копии кода не читается; выясняю, работает ли она.', 'rows': []}]

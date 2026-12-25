@@ -218,7 +218,7 @@ class LetterContract(unittest.TestCase):
         self.assertEqual(plain.count('входы закрыты'), 0)  # the breakage is told in the deviation only
         self.assertEqual(plain.count('закрыты входы шести стратегий'), 1)
         self.assertIn('★ Отмена фразой ждёт решения о списании. (11 из 12 правок серии) [ждёт вас]', plain)
-        self.assertIn('Противоречий 1, из них новых 1.', plain)
+        self.assertIn('Противоречий при уборке 1, из них новых 1.', plain)
         self.assertIn('- Сверка маржи — сделано в прошлой задаче.', plain)
         attachment = daily.standup_letter.render_attachment(value, '22.12.2026')
         self.assertNotIn('Нужно от вас', attachment)

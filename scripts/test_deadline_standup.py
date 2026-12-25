@@ -101,7 +101,7 @@ def test_no_time_left_sends_the_partial_edition_with_the_gap(home):
     assert facts["почему"] == "модель не собрала сверку суток"
     assert facts["когда_продакт_вернётся"].startswith("итоги этих суток войдут в оперативку 23.12")
     assert "21.12 11:00 МСК" in facts["когда_продакт_вернётся"]
-    assert facts["вчерашний_план"] == [{k: PLAN[k] for k in ("product", "action", "result", "deadline")}]
+    assert facts["обещания_прежнего_выпуска"] == [{k: PLAN[k] for k in ("product", "action", "result", "deadline")}]
     mail.assert_called_once()
     assert mail.call_args.args[:2] == (LETTER["subject"], LETTER["body"])
     with outbound.Ledger() as ledger:
@@ -263,7 +263,8 @@ def test_temporary_gap_retries_while_time_remains_and_mails_nothing(home):
     mail.assert_not_called()
     with outbound.Ledger() as ledger:
         held = ledger.thread("portfolio")["daily_held"]
-    assert held["event_id"] == "daily:2026-12-22" and "Не сверено" in held["plain"]
+    assert held["event_id"] == "daily:2026-12-22"
+    assert "Не сверено" in held["daily_edition"]["composition"]["gap_line"]
 
 
 def test_retry_without_the_gap_sends_the_whole_edition(home):

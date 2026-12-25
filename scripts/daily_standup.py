@@ -170,6 +170,14 @@ def backlog_packet(start: datetime, end: datetime) -> dict:
     return {"directory": str(directory), "files": files, "changes": changes, "asked_before": asked}
 
 
+def cleanup_snapshot(entry: dict) -> dict:
+    items = entry.get("daily_cleanup_pending") or EMPTY_CLEANUP
+    last = entry.get("daily_cleanup") or {}
+    at = entry.get("daily_cleanup_pending_at") or (last.get("at") if last.get("done") else None)
+    return {"items": items, "at": (standup_activity.instant(at).astimezone(DAY_ZONE).isoformat()
+                                  if at and any(items.values()) else None)}
+
+
 def source_packet(moment: datetime, *, snapshot: Path | None = None,
                   start: datetime | None = None, carried: dict[str, str] | None = None) -> dict:
     value = startup_context.packet()
@@ -359,8 +367,8 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 {{"intro":"коротко о предшественнике", "headline":"главное событие для темы",
 "previous_edition_reads":[{{"source":"адрес полного тела прежнего выпуска","quote":"его точная короткая цитата"}}],
 "outcomes":[{{"id":"прежний id","status":"получилось|частично|перенесено|снято",
-"detail":"краткий итог","deadline":"при переносе — когда","approach":"другой путь"}}],
-"plans":[{{"product":"предмет работы без внутренних номеров","action":"действие","result":"результат","deadline":"срок"}}],
+"detail":"краткий итог","deadline":"при переносе — когда","due_at":null,"approach":"другой путь"}}],
+"plans":[{{"product":"предмет работы без внутренних номеров","action":"действие","result":"результат","deadline":"срок","due_at":null}}],
 "directions":[{{"key":"ключ направления","state":"broken|waiting_owner|stalled|in_progress|done",
 "status":"одна-две фразы: что верхнеуровнево происходит в направлении",
 "progress":{{"done":0,"total":0,"counts":"что считается","source":"адрес перечня шагов"}}}}],
@@ -386,14 +394,36 @@ def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> st
 "decided":[{{"text":"что ты решил и делаешь сам — одна фраза","task_ids":[]}}],
 "deviations":[{{"text":"что случилось, что это значит, что делаешь","rows":[0]}}],
 "removed":[],"quiet":false,
+"cleanup_review":{{"closed":[],"ask":[],"contradictions":[]}},
 "gap":"строка пробела при insufficient, иначе пусто"}}
 Порядок письма: нужно от владельца (questions, actions), решил сам (decided), по направлениям
-(у каждого состояние, фраза status и работы), отклонения; уборку бэклога программа допишет
-сама из отдельного прохода. backlog_changes — правки бэклога за сутки: материал строк, не повод
+(у каждого состояние, фраза status и работы), отклонения и уборка бэклога.
+pending_cleanup содержит итог отдельной уборки, а at — время последней уборки.
+Сверь каждую запись с текущим планом и более поздними подтверждёнными фактами, которые
+используешь для строк письма. Для каждого массива items верни в cleanup_review столько же
+записей в том же порядке. В closed дай короткую строку: что закрыла уборка и что известно
+сейчас, особенно при частичном изменении или новом результате. В contradictions дай строку:
+в чём тогда было расхождение и действует ли оно сейчас. Исторический факт сохраняй один раз,
+с актуальными оговорками. Если закрытие и противоречие относятся к одной записи, назови в
+закрытии действие и его итог, а в противоречии — исходное расхождение, не повторяя итог.
+Если новых подтверждений нет, обозначь, на какой момент известен факт.
+Для ask верни {{"text":"текущий вопрос или чем он решился","resolved":false}}.
+resolved=true только когда решение подтверждено и вопрос больше не нужен; в text кратко
+назови это решение. Иначе сохрани выбор и уточни остающуюся часть вопроса. Активный вопрос
+уборки показывается в её блоке, не повторяй его в questions или actions.
+Уборка уже состоялась: её результат сверяй, а бэклог и план не редактируй.
+backlog_changes — правки бэклога за сутки: материал строк, не повод
 править бэклог. Письмо читают с телефона: все работы суток программа положит во вложение, по вкладке на направление, а в
 теле оставит у направления только открытые работы, которые владелец просил, поломки и
 достойное внимания; сделанное тело считает числом, названия — во вложении. Значимое сделанное
 назови во фразе status направления. Массивы могут быть пустыми.
+Для каждого нового обещания plans и перенесённого outcomes дай deadline словами и
+due_at как ISO 8601 с явным часовым поясом, если источник задаёт определимый момент.
+Сохраняй исходный срок и назови дату явно, если она известна. Для условного срока без даты
+или срока с недостаточной точностью дай due_at=null и передай условие или известную часть в deadline. Не выводи час или новый срок
+из времени сборки. Тихий выпуск сохраняет прежний срок, включая уже записанный due_at.
+Установленный по источникам результат назови среди итогов с оговоркой об окне сверки.
+Прошедший срок сам по себе ничего не говорит об исходе. Программа проверит срок при выдаче.
 Направления. Перечень — directions источника: ключ и имя хранит продакт, и по нему письмо
 группируется изо дня в день одинаково. Отнеси каждую строку rows к существующему направлению
 по явной связи (цель, проект задачи, родительская задача, строка плана), а не по похожему
@@ -627,7 +657,8 @@ def compose_response(text: str, path: Path, attempt_id: str, packet: dict,
     except json.JSONDecodeError:
         receipt = None
     if not isinstance(receipt, dict) or "standup_attempt" not in receipt:
-        return parse_composition(text, editions, activity, snapshot=snapshot, directions=directions)
+        value = parse_composition(text, editions, activity, snapshot=snapshot, directions=directions)
+        return check_delivery_fields(value, packet)
     if (receipt.keys() != {"standup_attempt", "sha256"} or receipt["standup_attempt"] != attempt_id
             or not isinstance(receipt["sha256"], str)):
         raise ValueError("Квитанция ответа не принадлежит этой попытке оперативки")
@@ -647,6 +678,39 @@ def compose_response(text: str, path: Path, attempt_id: str, packet: dict,
     value = json.loads(raw.decode("utf-8"))
     if not check_composition(value, editions, activity, snapshot=snapshot, directions=directions):
         raise ValueError("Полный файл ответа не содержит контракт оперативки")
+    return check_delivery_fields(value, packet)
+
+
+def check_delivery_fields(value: dict, packet: dict) -> dict:
+    basis = packet.get("pending_cleanup")
+    if basis is None:  # Callers reading a previously composed answer.
+        return value
+    items = basis["items"]
+    review = value.get("cleanup_review", EMPTY_CLEANUP)
+    if not isinstance(review, dict) or review.keys() != items.keys():
+        raise ValueError("Сверка уборки требует closed, ask и contradictions")
+    for key, rows in review.items():
+        if not isinstance(rows, list) or len(rows) != len(items[key]):
+            raise ValueError(f"Сверка уборки должна покрыть все записи {key} по порядку")
+        for row in rows:
+            if key == "ask":
+                if not isinstance(row, dict) or type(row.get("resolved")) is not bool:
+                    raise ValueError("Для вопроса уборки нужен признак resolved")
+                row = row.get("text")
+            bounded(row, 300)
+
+    prior = (packet.get("previous_editions") or [{}])[-1].get("plans", [])
+    timed = value["plans"] + [row for row in value["outcomes"] if row["status"] == "перенесено"]
+    for row in timed:
+        if "due_at" not in row:
+            raise ValueError("Каждый срок требует due_at: ISO 8601 с часовым поясом или null")
+        if row["due_at"] is not None:
+            standup_activity.instant(row["due_at"])
+    if value["quiet"] and any(old.get("due_at") is not None
+            and (new["due_at"] is None
+                 or standup_activity.instant(new["due_at"]) != standup_activity.instant(old["due_at"]))
+            for old, new in zip(prior, value["plans"])):
+        raise ValueError("Тихий выпуск сохраняет точное время прежнего срока")
     return value
 
 
@@ -921,6 +985,7 @@ AGENTS.md), закрой сам по навыку backlog: правка файл
 решение), — ask с вопросом; вопрос из backlog.asked_before не задавай повторно. Противоречие —
 в contradictions, already_recorded=true, если оно уже есть в plan. Только настоящие находки с
 основанием; не нашёл — пустые массивы. Пиши по-русски, без внутренних номеров, до 300 знаков.
+{TRADES_STAY_OUT}
 Источник:
 {startup_context.render(packet)}
 """
@@ -981,6 +1046,8 @@ def maybe_cleanup(moment: datetime, clock: Callable[[], datetime]) -> dict | Non
         thread = ledger.thread("portfolio")
         pending = thread.get("daily_cleanup_pending") or {key: [] for key in EMPTY_CLEANUP}
         thread["daily_cleanup_pending"] = {key: pending[key] + found[key] for key in EMPTY_CLEANUP}
+        if any(found.values()):
+            thread["daily_cleanup_pending_at"] = clock().isoformat()
         thread["daily_cleanup"] = {"day": day.isoformat(), "attempts": attempts, "done": True,
                                    "at": moment.isoformat()}
     return found
@@ -1086,7 +1153,7 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
     carried = carried_tasks(day, cut)
     if not force and clock() >= compose_until - MIN_COMPOSE:
         # No time left for a full composition: the available part goes now.
-        return send_held_or_partial(moment, day, event_id, start, pending, carried)
+        return send_held_or_partial(moment, day, event_id, start, pending, carried, clock=clock)
     stage = "sources"
     try:
         with tempfile.TemporaryDirectory(prefix="daily-standup-sources-") as directory:
@@ -1095,8 +1162,11 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
             packet = source_packet(cut if start else moment, snapshot=snapshot, start=start,
                                    carried=carried)
             packet["previous_editions"] = edition_context(previous_editions(legacy_path), snapshot=snapshot)
+            with outbound.Ledger() as ledger:
+                packet["pending_cleanup"] = cleanup_snapshot(ledger.thread("portfolio"))
             verify_edition_sources(packet["previous_editions"], snapshot=snapshot)
-            if mechanically_empty(packet) and not any(x.get("plans") for x in packet["previous_editions"][-1:]):
+            if (mechanically_empty(packet) and not any(packet["pending_cleanup"]["items"].values())
+                    and not any(x.get("plans") for x in packet["previous_editions"][-1:])):
                 if pending:
                     return {**pending, "deferred": True}
                 return {"action": "skip", "reason": "all mechanical sources are empty"}
@@ -1107,8 +1177,8 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
             if packet.get("daily_activity") is not None:
                 data["activity_window"] = packet["daily_activity"]["window"]
             place_directions(data, packet.get("directions") or [])
-            with outbound.Ledger() as ledger:
-                data["cleanup"] = ledger.thread("portfolio").get("daily_cleanup_pending") or EMPTY_CLEANUP
+            data["cleanup"] = packet["pending_cleanup"]["items"]
+            data["cleanup_at"] = packet["pending_cleanup"]["at"]
             if any(data["cleanup"].values()):
                 data["quiet"] = False
             labels = {x["id"]: x["product"] for x in
@@ -1132,23 +1202,18 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         if (force or clock() < compose_until - MIN_COMPOSE
                 or clock() + timedelta(seconds=thread_tick.LETTER_TIMEOUT) > moment + TICK_LIMIT):
             return failure
-        return send_held_or_partial(moment, day, event_id, start, failure, carried)
+        return send_held_or_partial(moment, day, event_id, start, failure, carried, clock=clock)
     if packet.get("wake_health"):
         # Persistent failures are a deviation, never completed work.
         data["deviations"].append({"text": "Фоновые проверки не проснулись; жду их восстановления.",
                                    "rows": []})
     data["gap_line"] = gap_line(data)
     data["window_text"] = window_text(data)
-    plain, html = render_plain(data), render_html(data)
     subject = f"Оперативка {local:%d.%m} — {data['headline']}"
     if data["questions"]:
         subject += f" — вопросы к вам ({len(data['questions'])})"
-    edition = {"event_id": event_id, "subject": subject, "plain": plain, "html": html,
-               "attachment": [f"operativka-{day.isoformat()}.html",
-                              standup_letter.render_attachment(data, f"{local:%d.%m.%Y}")],
-               "new_directions": data["new_directions"],
+    edition = {"event_id": event_id, "subject": subject, "new_directions": data["new_directions"],
                "daily_edition": {"composition": data, "plans": data["plans"],
-                                 "body": plain, "html": html,
                                  "previous_event_id": (packet["previous_editions"][-1]["event_id"]
                                                        if packet["previous_editions"] else None)}}
     if (data.get("insufficient") and not force
@@ -1161,19 +1226,41 @@ def maybe_send(moment: datetime | None = None, force: bool = False,
         return record_failure(moment, "composition",
                               "Временная причина: не сверены работы " + ", ".join(data["insufficient"])
                               + "; повтор до срока", code="TemporaryGap")
-    return deliver_edition(moment, edition)
+    delivery = deliver_edition(moment, edition, clock=clock)
+    if (delivery.get("code") == "CleanupChanged" and not force and clock() >= compose_until - MIN_COMPOSE
+            and clock() + timedelta(seconds=thread_tick.LETTER_TIMEOUT) <= moment + TICK_LIMIT):
+        return send_partial(moment, day, event_id, start, delivery, carried)
+    return delivery
 
 
-def deliver_edition(moment: datetime, edition: dict) -> dict:
+def deliver_edition(moment: datetime, edition: dict, *, clock: Callable[[], datetime] | None = None) -> dict:
     import thread_tick
-    attachment = edition.get("attachment")
+    clock = clock or tick_clock(moment)
+
+    def prepare(entry: dict):
+        saved = edition["daily_edition"]
+        data = saved["composition"]
+        basis = cleanup_snapshot(entry)
+        if basis != {"items": data["cleanup"], "at": data.get("cleanup_at")}:
+            return None
+        if any(data["cleanup"].values()) and "cleanup_review" not in data:
+            return None  # An edition held before cleanup reconciliation was introduced.
+        at = clock()
+        day = edition_day(edition)
+        plain, html = render_plain(data, at=at), render_html(data, at=at)
+        attachment = (f"operativka-{day.isoformat()}.html",
+                      standup_letter.render_attachment(data, f"{day:%d.%m.%Y}", at=at))
+        return plain, raw_message(thread_tick.MAIL_TO, edition["subject"], plain, html, attachment), {
+            **saved, "body": plain, "html": html,
+        }
+
     delivery = thread_tick.deliver(
-        "portfolio", "daily", edition["subject"], edition["plain"], moment,
-        raw_message=raw_message(thread_tick.MAIL_TO, edition["subject"], edition["plain"], edition["html"],
-                                tuple(attachment) if attachment else None),
+        "portfolio", "daily", edition["subject"], "", moment, prepare_daily=prepare,
         event_id=edition["event_id"], daily_edition=edition["daily_edition"])
     if delivery.get("action") == "fail":
-        return record_failure(moment, "delivery", delivery["reason"])
+        return record_failure(moment, "delivery", delivery["reason"], code=delivery.get("code"))
+    if delivery.get("action") != "send":
+        return delivery
     if edition.get("new_directions"):
         # Kept once the letter that introduced them has gone, so tomorrow groups the same way.
         try:
@@ -1184,19 +1271,20 @@ def deliver_edition(moment: datetime, edition: dict) -> dict:
         thread = ledger.thread("portfolio")
         thread["daily_standup"] = delivery
         thread.pop("daily_held", None)
-        if (edition["daily_edition"].get("composition") or {}).get("cleanup") == thread.get("daily_cleanup_pending"):
-            # Told once: the cleanup found after the previous letter went in this one.
-            thread.pop("daily_cleanup_pending", None)
     return delivery
 
 
 def send_held_or_partial(moment: datetime, day: date, event_id: str, start: datetime | None,
-                         failure: dict | None, carried: dict[str, str]) -> dict:
+                         failure: dict | None, carried: dict[str, str],
+                         *, clock: Callable[[], datetime]) -> dict:
     """At the deadline: the edition held for a temporary gap, else the partial one."""
     with outbound.Ledger() as ledger:
         held = ledger.thread("portfolio").get("daily_held")
     if held and held.get("event_id") == event_id:
-        return deliver_edition(moment, held)
+        delivery = deliver_edition(moment, held, clock=clock)
+        if delivery.get("code") != "CleanupChanged":
+            return delivery
+        failure = delivery
     return send_partial(moment, day, event_id, start, failure, carried)
 
 
@@ -1245,13 +1333,13 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
         "тема_начинается_с": f"Оперативка {day:%d.%m} — ",
         "чего_не_хватает": "сверки результатов за сутки: что из вчерашнего плана получилось и что сделано сверх него",
         "почему": cause,
-        "что_это_меняет": ("итоги вчерашнего плана сегодня не подтверждены; план на сегодня остаётся вчерашним; "
+        "что_это_меняет": ("итоги вчерашнего плана сегодня не подтверждены, его обещания остаются на сверку; "
                            "следы суток (коммиты и изменившиеся задачи) ниже даны без сверки по отчётам задач"),
         "когда_продакт_вернётся": (f"итоги этих суток войдут в оперативку {next_day:%d.%m}: её сверка начнётся с "
                                    f"{start.astimezone(DAY_ZONE):%d.%m %H:%M} МСК" if start else
                                    f"итоги этих суток войдут в оперативку {next_day:%d.%m}"),
-        "вчерашний_план": [{key: row.get(key) for key in ("product", "action", "result", "deadline")}
-                            for row in carried],
+        "обещания_прежнего_выпуска": [{**{key: row.get(key) for key in ("product", "action", "result")},
+                                      "deadline": standup_letter.deadline_text(row, moment)} for row in carried],
     }
     try:
         # The owner's standing exclusions live in each product's «Не делаем»;
@@ -1296,6 +1384,8 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
         "portfolio", "daily",
         f"оперативка за {day:%d.%m} к сроку 10:30 собрана не целиком; это выпуск с тем, "
         "что есть, и строкой о том, чего не хватает, что это меняет и когда продакт вернётся с остальным; "
+        "обещания_прежнего_выпуска — обещания на сверку: сохрани их сроки, без новых сроков и выводов "
+        "об исполнении. Время назови назначенным в прежнем выпуске, без обещания будущего исполнения; "
         "следы суток — по направлениям, если они даны; не_делаем_по_продуктам — указания владельца, "
         "чего не писать в оперативке: соблюдай их и в пересказе следов. " + TRADES_STAY_OUT,
         facts, moment, event_id=event_id, selected_by="daily_partial",

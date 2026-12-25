@@ -19,6 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from test_daily_standup import letter as standup_letter_fixture
 import outbound
 import daily_standup as daily
 import process_map_state as pms
@@ -129,19 +130,20 @@ class FailedWakeStaysInTheServiceJournal(unittest.TestCase):
                         "threads": {"companion": {"title": "Demo"}}}), \
                         mock.patch.object(daily, "sent_today", return_value=False), \
                         mock.patch.object(daily, "source_packet", return_value={
-                            "plan": "plan", "wake_health": daily.wake_health()}), \
-                        mock.patch.object(daily, "compose", return_value={
-                            "intro": "Планы дня", "plans": [], "questions": [], "outcomes": [], "extras": [], "removed": [], "waiting": [], "rows": [], "headline": "Восстановление", "quiet": False, "waiting_count": 0}), \
+                            "plan": "plan", "snapshots": {}, "threads": {}, "wake_health": daily.wake_health()}), \
+                        mock.patch.object(daily, "compose", return_value=standup_letter_fixture({
+                            "intro": "Планы дня", "plans": [], "questions": [], "outcomes": [],
+                            "rows": [], "headline": "Восстановление", "quiet": False})), \
                         mock.patch.object(tick, "MAIL_TO", "user@example.test"), \
                         mock.patch.object(tick, "MAIL_SCRIPT", Path(__file__)), \
                         mock.patch.object(tick, "MAIL_PYTHON", Path(__file__)), \
                         mock.patch.object(tick, "deliver", return_value={"action": "send"}) as deliver:
                     self.assertEqual(daily.maybe_send(AT, force=True)["action"], "send")
-                message = BytesParser(policy=policy.default).parsebytes(
-                    deliver.call_args.kwargs["raw_message"])
+                _, raw, _ = deliver.call_args.kwargs["prepare_daily"]({})
+                message = BytesParser(policy=policy.default).parsebytes(raw)
                 for kind in ("plain", "html"):
                     body = message.get_body(preferencelist=(kind,)).get_content()
-                    self.assertIn("Ждём восстановления фоновых проверок", body)
+                    self.assertIn("Фоновые проверки не проснулись", body)
                     self.assertNotIn(reason, body)
                     for fragment in ("runtime header", "/private/runtime/path", "partial answer",
                                      "input_too_large", "other diagnostic"):

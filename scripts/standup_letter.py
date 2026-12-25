@@ -9,6 +9,7 @@ moved goes to the attachment, one tab per direction.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from html import escape
 
 # Worst first: the order directions take in the letter and the order of the tally.
@@ -39,7 +40,16 @@ def takeaway(result: dict) -> str:
     return f"{result['takeaway']} {UNDATED_MARK}" if "undated" in result else result["takeaway"]
 
 
-def row_facts(data: dict, row: dict) -> list[str]:
+def deadline_passed(row: dict, at: datetime | None) -> bool:
+    return bool(at is not None and row.get("due_at") and datetime.fromisoformat(row["due_at"]) <= at)
+
+
+def deadline_text(row: dict, at: datetime | None) -> str:
+    deadline = row.get("deadline") or ""
+    return f"{deadline} (срок прошёл)" if deadline_passed(row, at) else deadline
+
+
+def row_facts(data: dict, row: dict, *, at: datetime | None = None) -> list[str]:
     """What came of yesterday's promise, what was done beyond it, what is next.
 
     These are the reconciled facts behind the row's sentence; the attachment
@@ -54,16 +64,16 @@ def row_facts(data: dict, row: dict) -> list[str]:
     extra = [takeaway(results[key]) for key in visible if key not in matched]
     planned += [
         f"{STATUS_MARKS[outcomes[key]['status']]} {outcomes[key]['detail']}"
-        + (f"; {outcomes[key]['deadline']}; {outcomes[key]['approach']}"
+        + (f"; {deadline_text(outcomes[key], None if data.get('quiet') else at)}; {outcomes[key]['approach']}"
            if outcomes[key]["status"] == "перенесено" else "")
         for key in row["outcome_ids"] if key not in row.get("outcome_in_results", {})]
     plans = [data["plans"][index] for index in row["plan_indexes"]]
     return ["; ".join(planned), "; ".join(extra),
             "; ".join(f"{p['action']} → {p['result']}" for p in plans),
-            "; ".join(p["deadline"] for p in plans)]
+            "; ".join(deadline_text(p, at) for p in plans)]
 
 
-FACT_LABELS = ("Из плана", "Сверх плана", "Дальше → результат", "Срок")
+FACT_LABELS = ("Из плана", "Сверх плана", "Назначенный шаг → результат", "Срок")
 
 
 def removed_rows(data: dict) -> list[str]:
@@ -149,13 +159,50 @@ def question_line(question: dict) -> str:
             f" Цена: {ends_sentence(question['tradeoff'])}")
 
 
-def letter(data: dict) -> _Out:
+def cleanup_sections(data: dict) -> dict:
+    items = data["cleanup"]
+    review = data.get("cleanup_review")
+    if review is None:  # Archived compositions have only the original wording.
+        return {"closed": [(closed_line(x), x.get("product")) for x in items["closed"]],
+                "ask": [(ask_line(x), x.get("product")) for x in items["ask"]],
+                "resolved": [],
+                "contradictions": [(ends_sentence(x["what"]), x) for x in items["contradictions"]]}
+    sections = {"closed": [(ends_sentence(text), row.get("product"))
+                            for row, text in zip(items["closed"], review["closed"], strict=True)],
+                "ask": [], "resolved": [],
+                "contradictions": [(ends_sentence(text), row)
+                                    for row, text in zip(items["contradictions"], review["contradictions"], strict=True)]}
+    for row, update in zip(items["ask"], review["ask"], strict=True):
+        key = "resolved" if update["resolved"] else "ask"
+        sections[key].append((ends_sentence(update["text"]), row.get("product")))
+    return sections
+
+
+def cleanup_time(data: dict) -> str:
+    if data.get("cleanup_at"):
+        return f"Последняя уборка — {datetime.fromisoformat(data['cleanup_at']):%d.%m.%Y в %H:%M} МСК."
+    return ""
+
+
+def overdue_promises(data: dict, at: datetime | None) -> list[str]:
+    plans = [f"{row['product']} — {row['deadline']}" for row in data["plans"] if deadline_passed(row, at)]
+    if not data.get("quiet"):
+        plans += [f"{row.get('label', row['id'])} — {row['deadline']}"
+                  for row in data["outcomes"] if row["status"] == "перенесено" and deadline_passed(row, at)]
+    return plans
+
+
+def letter(data: dict, *, at: datetime | None = None) -> _Out:
     out = _Out()
+    overdue = overdue_promises(data, at)
     if data.get("quiet"):
         out.para(f"Без изменений. В работе {len(data['plans'])}, вопросов нет.")
         if data["deviations"]:
             out.head("Отклонения")
             out.items([x["text"] for x in data["deviations"]])
+        if overdue:
+            out.head("Сроки прошли к отправке")
+            out.items(overdue)
         return out
     needs = [question_line(q) for q in data["questions"]] + [
         f"Действие: {ends_sentence(x['text'])}" for x in data["actions"]]
@@ -186,18 +233,22 @@ def letter(data: dict) -> _Out:
     if data["deviations"]:
         out.head("Отклонения")
         out.items([x["text"] for x in data["deviations"]])
-    cleanup = data["cleanup"]
-    if any(cleanup.values()):
+    if overdue:
+        out.head("Сроки прошли к отправке")
+        out.items(overdue)
+    if any(data["cleanup"].values()):
+        cleanup = cleanup_sections(data)
         out.head("Уборка бэклога")
-        if cleanup["closed"]:
-            out.para(f"Закрыл сам ({len(cleanup['closed'])}):")
-            out.items([closed_line(x) for x in cleanup["closed"]])
-        if cleanup["ask"]:
-            out.para("Нужен ваш ответ:")
-            out.items([ask_line(x) for x in cleanup["ask"]])
+        if when := cleanup_time(data):
+            out.para(when)
+        for key, title in (("closed", "Закрыл сам"), ("ask", "Нужен ваш ответ"),
+                           ("resolved", "Вопрос решён")):
+            if cleanup[key]:
+                out.para(f"{title} ({len(cleanup[key])})")
+                out.items([text for text, _ in cleanup[key]])
         if cleanup["contradictions"]:
-            new = sum(not x["already_recorded"] for x in cleanup["contradictions"])
-            out.para(f"Противоречий {len(cleanup['contradictions'])}, из них новых {new}."
+            new = sum(not row["already_recorded"] for _, row in cleanup["contradictions"])
+            out.para(f"Противоречий при уборке {len(cleanup['contradictions'])}, из них новых {new}."
                      " Подробно — вкладка «Уборка бэклога» во вложении.")
     footer = []
     if data.get("idle_directions"):
@@ -211,8 +262,8 @@ def letter(data: dict) -> _Out:
     return out
 
 
-def render_plain(data: dict) -> str:
-    return "\n".join(letter(data).plain).strip("\n")
+def render_plain(data: dict, *, at: datetime | None = None) -> str:
+    return "\n".join(letter(data, at=at).plain).strip("\n")
 
 
 BODY_CSS = ("body{margin:0;color:#202124;font:16px/1.45 Arial,sans-serif}"
@@ -223,11 +274,11 @@ BODY_CSS = ("body{margin:0;color:#202124;font:16px/1.45 Arial,sans-serif}"
             "@media(max-width:520px){.card{padding:10px}}")
 
 
-def render_html(data: dict) -> str:
+def render_html(data: dict, *, at: datetime | None = None) -> str:
     return ("<!doctype html><html lang=ru><head><meta charset=utf-8>"
             '<meta name=viewport content="width=device-width, initial-scale=1">'
             f"<style>{BODY_CSS}</style></head><body><main class=card><h1>Оперативка</h1>"
-            + "".join(letter(data).html) + "</main></body></html>")
+            + "".join(letter(data, at=at).html) + "</main></body></html>")
 
 
 # ---------------------------------------------------------------------------
@@ -257,12 +308,12 @@ def _state(state: str) -> str:
     return f"<span class=state style='color:{colour}'>{label}</span>"
 
 
-def _item(data: dict, row: dict) -> str:
+def _item(data: dict, row: dict, at: datetime | None) -> str:
     mark, priority = PRIORITIES[row["priority"]]
     origin = row["origin"]
     origin_text = ORIGINS[origin["kind"]] + ("" if origin["recorded"] else " — по входам задачи, не записано")
     facts = "".join(f"<dt>{label}</dt><dd>{escape(value)}</dd>"
-                    for label, value in zip(FACT_LABELS, row_facts(data, row)) if value)
+                    for label, value in zip(FACT_LABELS, row_facts(data, row, at=at)) if value)
     progress = progress_text(row.get("progress"))
     return (f"<div class=item style='border-left-color:{STATES[row['state']][1]}'>"
             f"<h3>{mark} {escape(row['work'])}</h3><div>{_state(row['state'])}"
@@ -271,7 +322,7 @@ def _item(data: dict, row: dict) -> str:
             + f"<p class=meta>{escape(origin_text)}</p></div>")
 
 
-def render_attachment(data: dict, day: str) -> str:
+def render_attachment(data: dict, day: str, *, at: datetime | None = None) -> str:
     groups = by_direction(data)
     tabs = [("overview", "Обзор", None)] + [
         (f"d{n}", titles(data)[d["key"]], len(rows)) for n, (d, rows) in enumerate(groups)]
@@ -307,19 +358,20 @@ def render_attachment(data: dict, day: str) -> str:
         overview.append("<h2>Снято</h2><ul>" + "".join(f"<li>{escape(x)}</li>" for x in removed) + "</ul>")
     out.append("<section class=panel id=p-overview>" + "".join(overview) + "</section>")
     for n, (_, rows) in enumerate(groups):
-        out.append(f"<section class=panel id=p-d{n}>" + "".join(_item(data, row) for _, row in rows) + "</section>")
+        out.append(f"<section class=panel id=p-d{n}>" + "".join(_item(data, row, at) for _, row in rows) + "</section>")
     if any(cleanup.values()):
-        parts = []
-        for title, values, text in (
-                ("Закрыл сам", cleanup["closed"], closed_line),
-                ("Нужен ваш ответ", cleanup["ask"], ask_line),
-                ("Противоречия", cleanup["contradictions"],
-                 lambda x: ends_sentence(x["what"]) + ("" if x["already_recorded"] else " Новое."))):
+        sections = cleanup_sections(data)
+        when = cleanup_time(data)
+        parts = [f"<p>{escape(when)}</p>"] if when else []
+        contradictions = [(text + ("" if row["already_recorded"] else " Новое при уборке."),
+                           row.get("product")) for text, row in sections["contradictions"]]
+        for title, values in (("Закрыл сам", sections["closed"]), ("Нужен ваш ответ", sections["ask"]),
+                              ("Вопрос решён", sections["resolved"]), ("Противоречия", contradictions)):
             if values:
                 parts.append(f"<h2>{title} ({len(values)})</h2><ul>"
-                             + "".join(f"<li>{escape(text(x))}"
-                                       + (f" <span class=meta>{escape(x['product'])}</span>" if x.get("product") else "")
-                                       + "</li>" for x in values) + "</ul>")
+                             + "".join(f"<li>{escape(text)}"
+                                       + (f" <span class=meta>{escape(product)}</span>" if product else "")
+                                       + "</li>" for text, product in values) + "</ul>")
         out.append("<section class=panel id=p-cleanup>" + "".join(parts) + "</section>")
     out.append("</div></body></html>")
     return "".join(out)
