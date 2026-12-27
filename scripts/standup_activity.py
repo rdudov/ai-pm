@@ -32,6 +32,10 @@ FACT_PATHS = (".runner/runner.json", ".runner/terminal-runs.jsonl", "reviews/rou
               "reviews/admissions.jsonl", "reviews/infrastructure-obligations.jsonl", "phases.json")
 MAX_SOURCE_BYTES = 2_000_000
 MAX_FACT_PAGES = 32
+# Keep small days inline. Larger lists use whole JSON records in the source
+# snapshot; a record larger than the page target still keeps the hard cap.
+INLINE_ACTIVITY_CHARS = 80_000
+ACTIVITY_PAGE_CHARS = 24_000
 
 
 class SourceUnavailable(ValueError):
@@ -562,6 +566,80 @@ def window_facts(directory: Path, start: datetime, end: datetime, position: dict
     raise startup_context.InputLimitError(f"События задачи {directory} не помещаются; охват суток неполон")
 
 
+def _activity_pages(records: list[dict], section: str, snapshot: Path) -> list[dict]:
+    """Freeze ordered arrays of whole records using the existing source reader."""
+    pages = []
+    records_on_page = []
+    chars = 2  # JSON array brackets
+
+    def save():
+        text = "[" + ",".join(records_on_page) + "]"
+        startup_context.require_size(text, startup_context.MAX_PACKET_CHARS, "daily activity page")
+        path = snapshot / f"{section}-{len(pages) + 1}.json"
+        pages.append(inventory_source(path, text.encode("utf-8"), snapshot=snapshot))
+
+    for record in records:
+        text = startup_context.render(record)
+        if records_on_page and chars + 1 + len(text) > ACTIVITY_PAGE_CHARS:
+            save()
+            records_on_page = []
+            chars = 2
+        chars += len(text) + bool(records_on_page)
+        records_on_page.append(text)
+    if records_on_page:
+        save()
+    return pages
+
+
+def activity_context(inventory: dict, snapshot: Path | None) -> dict:
+    """Represent the complete inventory inline or by exact snapshot pages."""
+    text = startup_context.render(inventory)
+    if snapshot is None or len(text) <= INLINE_ACTIVITY_CHARS:
+        startup_context.require_size(text, startup_context.MAX_PACKET_CHARS, "daily activity inventory")
+        return inventory
+    catalog = inventory["source_catalog"]
+    context = {
+        **inventory,
+        "candidates": {"pages": _activity_pages(inventory["candidates"], "candidates", snapshot)},
+        "source_catalog": {
+            **catalog,
+            "directories": {"pages": _activity_pages(catalog["directories"], "source-catalog", snapshot)},
+        },
+        "inventory_sha256": startup_context.digest_text(text),
+    }
+    startup_context.require_size(startup_context.render(context),
+                                 startup_context.MAX_PACKET_CHARS, "daily activity manifest")
+    return context
+
+
+def read_activity(context: dict, snapshot: Path | None) -> dict:
+    """Recover every candidate and original source identity for validation."""
+    if "inventory_sha256" not in context:
+        return context
+    if snapshot is None:
+        raise SourceUnavailable("Требуется снимок описи суток")
+
+    def records(section):
+        complete = []
+        for ref in section["pages"]:
+            text = read_inventory_source(Path(ref["source"]), ref["bytes"], ref["sha256"],
+                                         snapshot=snapshot)
+            complete.extend(json.loads(text))
+        return complete
+
+    result = dict(context)
+    expected = result.pop("inventory_sha256")
+    catalog = result["source_catalog"]
+    try:
+        result["candidates"] = records(result["candidates"])
+        result["source_catalog"] = {**catalog, "directories": records(catalog["directories"])}
+    except startup_context.InputLimitError as error:
+        raise SourceUnavailable(str(error)) from error
+    if startup_context.digest_text(startup_context.render(result)) != expected:
+        raise SourceUnavailable("Опись суток из снимка не совпадает с полной описью сбора")
+    return result
+
+
 def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None,
             snapshot: Path | None = None, start: datetime | None = None,
             carried: dict[str, str] | None = None) -> dict:
@@ -587,7 +665,8 @@ def collect(moment: datetime, zone: str, *, checkpoint_path: Path | None = None,
                     or not isinstance(payload["positions"], dict)):
                 raise ValueError(f"Повреждена позиция чтения оперативки {path}")
             positions = payload["positions"]
-        result = _collect(moment, zone, positions, snapshot=snapshot, start=start, carried=carried)
+        inventory = _collect(moment, zone, positions, snapshot=snapshot, start=start, carried=carried)
+        result = activity_context(inventory, snapshot)
         payload = {"repository": repository, "positions": positions}
         saved = {"schema_version": 1, "payload": payload,
                  "sha256": startup_context.digest_text(startup_context.render(payload))}
@@ -681,8 +760,6 @@ def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | N
                           for name, value in config.items()},
               "catalogue_count": len(tasks), "candidates": candidates}
     compact_sources(result)
-    startup_context.require_size(startup_context.render(result),
-                                 startup_context.MAX_PACKET_CHARS, "daily activity inventory")
     return result
 
 

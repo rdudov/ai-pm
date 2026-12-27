@@ -103,6 +103,43 @@ def test_full_inventory_is_not_a_plan_catalogue_status_date_or_first_n_filter(ru
     assert not daily.mechanically_empty({'plan':'', 'snapshots':{}, 'threads':{}, 'daily_activity':inventory})
 
 
+def test_large_inventory_keeps_complete_window_events_and_catalog(runtime, tmp_path, monkeypatch):
+    task(runtime, 1)
+    task(runtime, 2)
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    facts_path = runtime[0] / "tasks" / "1-example" / "phases.json"
+    facts_path.write_text("{}")
+    events = [{"id": str(index), "fact": {"recorded_at": NOW.isoformat(), "detail": "я" * 2500}}
+              for index in range(110)]
+    monkeypatch.setattr(task_news, "engine_facts",
+                        lambda *args: {"events": events, "cursors": {"page": 1}, "more": False})
+    position = tmp_path / "standup-position.json"
+    with pytest.raises(startup_context.InputLimitError, match="daily activity inventory"):
+        activity.collect(NOW, "UTC", checkpoint_path=position)
+    assert not position.exists()
+
+    context = activity.collect(NOW, "UTC", snapshot=snapshot, checkpoint_path=position)
+    assert position.is_file()
+    assert len(startup_context.render(context)) < activity.INLINE_ACTIVITY_CHARS
+    rebuilt = activity.read_activity(context, snapshot)
+    assert len(startup_context.render(rebuilt)) > startup_context.MAX_PACKET_CHARS
+    assert [row["events"] for row in rebuilt["candidates"]] == [events, events]
+    assert len(activity.assessment_units(rebuilt)) == 2
+    assert rebuilt["window"]["end"] == NOW.isoformat()
+
+    omitted = copy.deepcopy(context)
+    omitted["candidates"]["pages"].pop()
+    with pytest.raises(activity.SourceUnavailable, match="не совпадает"):
+        activity.read_activity(omitted, snapshot)
+
+    ref = context["candidates"]["pages"][0]
+    address = activity.snapshot_address(snapshot, Path(ref["source"]), ref["bytes"], ref["sha256"])
+    address.unlink()
+    with pytest.raises(activity.SourceUnavailable, match="Не прочитан снимок"):
+        activity.read_activity(context, snapshot)
+
+
 def test_product_receipt_includes_old_task_and_validates_actual_proof(runtime):
     directory = task(runtime, 1, NOW-timedelta(days=10))
     proof = directory / 'installed.json'
@@ -439,6 +476,7 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
 
     # The day's window ends at the collection hour; here that is NOW itself.
     monkeypatch.setattr(daily, 'COLLECT_AT', NOW.astimezone(daily.DAY_ZONE).time())
+    monkeypatch.setattr(activity, 'INLINE_ACTIVITY_CHARS', 1)
 
     def collect_packet(moment, *, snapshot, start=None, carried=None):
         assert moment == NOW and start == NOW - timedelta(hours=24)
@@ -449,6 +487,7 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
         assert f'--snapshot "{snapshots[0]}" --source' in input
         (tasks[0] / 'findings.md').write_text('Сокращённая новая редакция.')
         request = json.loads(input.split('Источник:\n', 1)[1])
+        assert activity.read_activity(request['daily_activity'], snapshots[0]) == inventory
         ref = request['previous_editions'][0]['body_source']
         text = activity.read_inventory_source(Path(ref['source']), ref['bytes'], ref['sha256'], snapshot=snapshots[0])
         value['previous_edition_reads'] = [{'source':ref['source'], 'quote':text}]
