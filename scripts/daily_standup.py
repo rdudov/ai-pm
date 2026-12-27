@@ -471,7 +471,14 @@ waiting_owner, а отклонение не говорит, что ждёт ег
 в rows.outcome_ids, каждый шаг — в rows.plan_indexes.
 У строки без подтверждённых исходов опусти thread, task_ids и result_ids.
 outcome_in_results опусти, если совпадений нет.
-daily_activity перечисляет кандидатов. Для каждого открой полные findings/verification
+daily_activity перечисляет кандидатов. Если candidates и source_catalog.directories
+заданы объектами pages, открой каждую страницу через ту же команду --source ниже:
+text каждой страницы — полный JSON-массив. Соедини массивы по порядку отдельно для
+candidates и source_catalog.directories. Для больших страниц перенаправь JSON-ответ
+команды в рабочий файл и разбери его локально; вывод инструмента может его обрезать.
+Сверь все записи, включая события и observations, и прочитай названные в них
+первичные источники. При недоступной странице остановись и сообщи об ошибке.
+Для каждого кандидата открой полные findings/verification
 при наличии и датированные основания. В product_records адреса свежих материалов
 продакта заданы как directory/files. Читай проверки, установку и доставку, в том числе
 без прогона и квитанции task_news. Свежесть даёт повод читать.
@@ -659,6 +666,8 @@ def parse_composition(text: str, editions: list[dict] | None = None, activity: d
 def compose_response(text: str, path: Path, attempt_id: str, packet: dict,
                      *, snapshot: Path | None = None) -> dict:
     editions, activity = packet.get("previous_editions"), packet.get("daily_activity")
+    if activity is not None:
+        activity = standup_activity.read_activity(activity, snapshot)
     directions = packet.get("directions")
     try:
         receipt = json.loads(text)
