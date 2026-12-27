@@ -19,6 +19,7 @@ import outbound
 import process_map_state as observer
 import product_memory
 import product_goal
+import regular_jobs
 import standup_activity as activity
 import startup_context
 import task_news
@@ -470,8 +471,13 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
     monkeypatch.setattr(thread_tick, 'MAIL_TO', 'user@example.test')
     monkeypatch.setattr(thread_tick, 'MAIL_SCRIPT', Path(__file__))
     monkeypatch.setattr(thread_tick, 'MAIL_PYTHON', Path(__file__))
+    job = dict(id='code-backup', title='Копия кода', unit='example.service',
+               source='journal:example', journal_argv=['journal-read'])
+    with mock.patch.object(product_memory, 'installation', return_value={'regular_jobs': [job]}), \
+         mock.patch.object(regular_jobs.subprocess, 'run', side_effect=OSError('journal unavailable')):
+        jobs = regular_jobs.collect(NOW)
     packet = {'plan':'Текущий план', 'snapshots':{}, 'threads':{}, 'daily_activity':inventory,
-              'regular_jobs':[{'title':'Копия кода', 'state':'unknown'}]}
+              'regular_jobs':jobs}
     snapshots = []
 
     # The day's window ends at the collection hour; here that is NOW itself.
@@ -487,6 +493,7 @@ def test_twenty_results_five_prior_promises_one_future_step_mime_and_ledger(runt
         assert f'--snapshot "{snapshots[0]}" --source' in input
         (tasks[0] / 'findings.md').write_text('Сокращённая новая редакция.')
         request = json.loads(input.split('Источник:\n', 1)[1])
+        assert request['required_job_news'] == ['Копия кода: состояние неизвестно, журнал недоступен']
         assert activity.read_activity(request['daily_activity'], snapshots[0]) == inventory
         ref = request['previous_editions'][0]['body_source']
         text = activity.read_inventory_source(Path(ref['source']), ref['bytes'], ref['sha256'], snapshot=snapshots[0])
