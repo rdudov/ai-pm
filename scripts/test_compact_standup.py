@@ -23,6 +23,8 @@ def episode(hours, recovered=False):
     start = NOW - timedelta(hours=hours)
     rows = [journal(start - timedelta(hours=1), 'example.service: Deactivated successfully.'),
             journal(start, "example.service: Failed with result 'exit-code'.")]
+    if hours > 24:
+        rows.append(journal(NOW - timedelta(minutes=2), "example.service: Failed with result 'exit-code'."))
     if recovered:
         rows.append(journal(NOW - timedelta(minutes=1), 'example.service: Deactivated successfully.'))
     return jobs.summarize(rows, CONFIG, NOW)
@@ -238,6 +240,17 @@ class LetterContract(unittest.TestCase):
 
 
 class JournalNews(unittest.TestCase):
+    def test_single_failed_run_does_not_establish_outage_duration(self):
+        failed_at = NOW - timedelta(days=6)
+        rows = [journal(failed_at, "example.service: Failed with result 'exit-code'."),
+                journal(failed_at + timedelta(seconds=1), 'Failed to start example.service Archive.')]
+        for observed_at in (NOW, NOW + timedelta(days=7)):
+            state = jobs.summarize(rows, CONFIG, observed_at)
+            self.assertEqual(state['state'], 'failed')
+            self.assertEqual(jobs.required_news([state], None), [
+                f"Архив: запуск {failed_at:%d.%m.%Y} завершился сбоем; длительность не установлена"
+            ])
+
     def test_long_short_recovered_and_delivered_cutoff(self):
         self.assertIn('продолжается', jobs.required_news([episode(49)], None)[0])
         self.assertEqual(jobs.required_news([episode(23)], None), [])
@@ -250,6 +263,7 @@ class JournalNews(unittest.TestCase):
 
     def test_recovered_episode_does_not_claim_current_health_after_new_failure(self):
         rows = [journal(NOW-timedelta(days=4), "example.service: Failed with result 'timeout'."),
+                journal(NOW-timedelta(days=2), "example.service: Failed with result 'timeout'."),
                 journal(NOW-timedelta(hours=2), 'example.service: Deactivated successfully.'),
                 journal(NOW-timedelta(hours=1), "example.service: Failed with result 'exit-code'.")]
         state = jobs.summarize(rows, CONFIG, NOW)
@@ -295,6 +309,7 @@ class JournalNews(unittest.TestCase):
 
     def test_real_reader_to_packet_to_composer_to_news_with_controlled_transport(self):
         rows = [journal(NOW-timedelta(days=4), "example.service: Failed with result 'exit-code'."),
+                journal(NOW-timedelta(days=2), "example.service: Failed with result 'exit-code'."),
                 journal(NOW-timedelta(hours=1), 'example.service: Deactivated successfully.')]
         def read(argv, **kw):
             kw['stdout'].write(('\n'.join(json.dumps(x) for x in rows)).encode())
@@ -302,7 +317,7 @@ class JournalNews(unittest.TestCase):
         with mock.patch.object(jobs.product_memory, 'installation', return_value={'regular_jobs':[CONFIG]}), \
              mock.patch.object(jobs.subprocess, 'run', side_effect=read):
             states = jobs.collect(NOW)
-        told = 'Архив четыре дня не обновлялся, вчера восстановился сам; слежу.'
+        told = 'Архив несколько раз завершался сбоем, затем успешно отработал; слежу.'
         answer = copy.deepcopy(SAMPLE); answer['deviations'] = [dict(text=told, rows=[])]
         with mock.patch.object(daily.subprocess, 'run', return_value=subprocess.CompletedProcess([],0,json.dumps(answer),'')) as model:
             data = daily.compose({'regular_jobs':states}, '2026-11-16')

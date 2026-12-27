@@ -335,13 +335,17 @@ def goal_observations(start: datetime, tasks: dict, directions: dict, *, snapsho
                   for unit in units.values()] for key, units in observations.items()}
 
 
+def source_references(inventory: dict) -> dict:
+    return {item["id"]: {**{key: value for key, value in item.items() if key not in {"id", "name"}},
+                         "source": str(Path(group["directory"]) / item["name"])}
+            for group in inventory.get("source_catalog", {}).get("directories", [])
+            for item in group["files"]}
+
+
 def assessment_units(inventory: dict) -> dict:
     """One root reading plus every distinct goal/checkpoint primary source."""
     result = {}
-    references = {item["id"]: {**{key: value for key, value in item.items() if key not in {"id", "name"}},
-                               "source": str(Path(group["directory"]) / item["name"])}
-                  for group in inventory.get("source_catalog", {}).get("directories", [])
-                  for item in group["files"]}
+    references = source_references(inventory)
     for candidate in inventory["candidates"]:
         root_ref = candidate["sources"][0]
         root = str(Path((references[root_ref] if isinstance(root_ref, str) else root_ref)["source"]).parent)
@@ -1007,8 +1011,22 @@ def main() -> None:
                         metavar=("PATH", "BYTES", "SHA256"))
     mode.add_argument("--gmail-receipt", nargs=5,
                       metavar=("TASK", "PROOF", "BYTES", "SHA256", "MESSAGE_ID"))
+    mode.add_argument("--packet", type=Path, help="Пакет текущей попытки оперативки")
+    parser.add_argument("--source-id", action="append", default=[],
+                        help="Адрес из каталога пакета; можно указать несколько")
     parser.add_argument("--snapshot", type=Path)
     args = parser.parse_args()
+    if args.source_id and args.packet is None:
+        parser.error("--source-id требует --packet")
+    if args.packet is not None:
+        packet = json.loads(args.packet.read_text(encoding="utf-8"))
+        inventory = read_activity(packet["daily_activity"], args.snapshot)
+        if not args.source_id:
+            print(startup_context.render(inventory))
+            return
+        references = source_references(inventory)
+        args.source = [(ref["source"], ref["bytes"], ref["sha256"])
+                       for ref in (references[key] for key in args.source_id)]
     if args.gmail_receipt:
         task, proof, size, sha256, message_id = args.gmail_receipt
         root = Path(task).resolve(strict=True)

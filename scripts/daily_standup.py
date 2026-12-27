@@ -74,6 +74,12 @@ TRADES_STAY_OUT = ("Оперативка — о работах, а не о сд�
                    "суммы сделок и прибыль торгового робота не пиши ни в теле, ни во вложении — владелец "
                    "получает их в отчёте робота. Результат работы робота называй словами: что проверено, "
                    "что изменилось, что мешает.")
+JOB_NEWS_GUIDANCE = (
+    "Для темы и текста про регулярную работу сохраняй дату запуска, известный исход и "
+    "неопределённость. Время с последнего отказа не равно длительности простоя. "
+    "Серию повторных отказов описывай только по подтверждённым запускам. "
+    "Отказ проверки копий сам по себе не доказывает потерю кода."
+)
 SCHEDULED_STEPS = (
     "Во всём тексте для владельца, включая тему и вложение, пиши о назначенных шагах так, "
     "чтобы фраза была верна и до, и после назначенного времени. Назови, что и на когда "
@@ -369,8 +375,27 @@ def validate_composition(data: dict, editions: list[dict], activity: dict | None
     validate_letter(data, directions or [], activity)
 
 
-def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None) -> str:
+def prompt(packet: dict, local_date: str, *, snapshot: Path | None = None,
+           packet_path: Path | None = None) -> str:
     snapshot_option = f" --snapshot {json.dumps(str(snapshot), ensure_ascii=False)}" if snapshot is not None else ""
+    workspace = ""
+    if packet_path is not None:
+        packet_arg = json.dumps(str(packet_path), ensure_ascii=False)
+        workspace = f"""
+Пакет этой попытки сохранён по адресу {packet_arg}. Если в нём есть daily_activity, команда
+python3 scripts/standup_activity.py{snapshot_option} --packet {packet_arg}
+выдаёт полную опись, проверив и соединив все страницы. Сохрани этот вывод в файл
+и выбирай из него целые записи нужными группами, включая конец описи. Та же
+команда с повторяемым --source-id ID читает полные зафиксированные тексты по
+идентификаторам каталога. Не копируй адреса, размеры и хеши в свой скрипт.
+Даже при групповом чтении сохраняй исходный адрес из строки ответа в evidence.
+Большой вывод направляй в файл. Дочитывай каждый обязательный источник целиком.
+Сначала записывай сверенные оценки группами в файл ответа, чтобы после сжатия
+вернуться с первой несверенной группы. Структурные проверки выполняет команда
+python3 scripts/daily_standup.py{snapshot_option} --check-response {packet_arg} ФАЙЛ_ОТВЕТА
+Она проверяет черновик по тем же правилам, что при приёмке, и ничего не отправляет.
+Исправь указанную ошибку в черновике. Для этого не нужно читать код проверок.
+"""
     return f"""Составь оперативку на {local_date}: письмо по направлениям. Верни только JSON:
 {{"intro":"коротко о предшественнике", "headline":"главное событие для темы",
 "previous_edition_reads":[{{"source":"адрес полного тела прежнего выпуска","quote":"его точная короткая цитата"}}],
@@ -472,7 +497,8 @@ waiting_owner, а отклонение не говорит, что ждёт ег
 У строки без подтверждённых исходов опусти thread, task_ids и result_ids.
 outcome_in_results опусти, если совпадений нет.
 daily_activity перечисляет кандидатов. Если candidates и source_catalog.directories
-заданы объектами pages, открой каждую страницу через ту же команду --source ниже:
+заданы объектами pages, восстанови их командой чтения пакета, если она дана.
+Иначе открой каждую страницу через ту же команду --source ниже:
 text каждой страницы — полный JSON-массив. Соедини массивы по порядку отдельно для
 candidates и source_catalog.directories. Для больших страниц перенаправь JSON-ответ
 команды в рабочий файл и разбери его локально; вывод инструмента может его обрезать.
@@ -613,6 +639,7 @@ takeaway в той же строке, если исход лишь этап то
 regular_jobs — первичный журнал регулярных работ. Каждый факт из
 required_job_news — обязательное отклонение: перескажи его
 своими словами, скажи, что это значит для владельца и что ты делаешь.
+{JOB_NEWS_GUIDANCE}
 Пиши кратко во всех разделах, включая тему. Прежние планы и квитанции даны в
 previous_editions. До вывода прочитай полные body_source и html_source тех же
 редакций командой --source выше, подставляя их source, bytes и sha256.
@@ -622,6 +649,7 @@ previous_editions. До вывода прочитай полные body_source �
 сверки. При ошибке чтения прекрати составление, не подставляй выдержку.
 Не выдумывай факты; прочитай полный текущий план и относящиеся оригиналы.
 wake_health программа добавит в отклонения; это не сделанная работа.
+{workspace}
 Источник:
 {startup_context.render({**packet, "required_job_news": job_news(packet)})}
 """
@@ -665,20 +693,28 @@ def parse_composition(text: str, editions: list[dict] | None = None, activity: d
 
 def compose_response(text: str, path: Path, attempt_id: str, packet: dict,
                      *, snapshot: Path | None = None) -> dict:
-    editions, activity = packet.get("previous_editions"), packet.get("daily_activity")
-    if activity is not None:
-        activity = standup_activity.read_activity(activity, snapshot)
-    directions = packet.get("directions")
+    activity = response_activity(packet, snapshot)
     try:
         receipt = json.loads(text)
     except json.JSONDecodeError:
         receipt = None
     if not isinstance(receipt, dict) or "standup_attempt" not in receipt:
-        value = parse_composition(text, editions, activity, snapshot=snapshot, directions=directions)
+        value = parse_composition(text, packet.get("previous_editions"), activity,
+                                  snapshot=snapshot, directions=packet.get("directions"))
         return check_delivery_fields(value, packet)
     if (receipt.keys() != {"standup_attempt", "sha256"} or receipt["standup_attempt"] != attempt_id
             or not isinstance(receipt["sha256"], str)):
         raise ValueError("Квитанция ответа не принадлежит этой попытке оперативки")
+    return file_composition(path, packet, activity, snapshot=snapshot, expected_sha=receipt["sha256"])
+
+
+def response_activity(packet: dict, snapshot: Path | None) -> dict | None:
+    context = packet.get("daily_activity")
+    return standup_activity.read_activity(context, snapshot) if context is not None else None
+
+
+def file_composition(path: Path, packet: dict, activity: dict | None, *, snapshot: Path | None = None,
+                     expected_sha: str | None = None) -> dict:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as handle:
@@ -690,10 +726,11 @@ def compose_response(text: str, path: Path, attempt_id: str, packet: dict,
         raise ValueError("Недоступен полный файл ответа этой попытки оперативки") from error
     if len(raw) > MAX_COMPOSITION_BYTES:
         raise ValueError(f"Ответ оперативки больше {MAX_COMPOSITION_BYTES} байт")
-    if hashlib.sha256(raw).hexdigest() != receipt["sha256"]:
+    if expected_sha is not None and hashlib.sha256(raw).hexdigest() != expected_sha:
         raise ValueError("SHA256 полного ответа оперативки не совпадает с квитанцией")
     value = json.loads(raw.decode("utf-8"))
-    if not check_composition(value, editions, activity, snapshot=snapshot, directions=directions):
+    if not check_composition(value, packet.get("previous_editions"), activity,
+                             snapshot=snapshot, directions=packet.get("directions")):
         raise ValueError("Полный файл ответа не содержит контракт оперативки")
     return check_delivery_fields(value, packet)
 
@@ -759,7 +796,7 @@ def model_timeout(until: datetime | None, clock: Callable[[], datetime] = now) -
     return min(MODEL_TIMEOUT, left)
 
 
-def correction_request(original: str, previous: Path, error: Exception) -> str:
+def correction_request(original: Path, previous: Path, error: Exception) -> str:
     """Fix the answer this attempt already wrote instead of composing it again.
 
     A rebuild from scratch takes as long as the first pass (20-25 minutes on
@@ -767,7 +804,9 @@ def correction_request(original: str, previous: Path, error: Exception) -> str:
     started over on the next tick. The rejected answer stays on disk and only
     the named defect is corrected.
     """
-    return (original + "\n\nТвой ответ уже составлен и лежит в "
+    return ("Исправь JSON утренней оперативки. Исходное задание, пакет и команда проверки "
+            f"сохранены в {json.dumps(str(original), ensure_ascii=False)}. "
+            "Открой нужные для исправления части. Твой ответ уже составлен и лежит в "
             f"{json.dumps(str(previous), ensure_ascii=False)}. Программа его отклонила: {error}\n"
             "Не составляй письмо заново и не перечитывай источники ради уже готового: исправь в этом "
             "ответе только названное (при необходимости дочитай то, что нужно для исправления), "
@@ -776,10 +815,15 @@ def correction_request(original: str, previous: Path, error: Exception) -> str:
 
 def compose(packet: dict, local_date: str, *, snapshot: Path | None = None,
             until: datetime | None = None, clock: Callable[[], datetime] = now) -> dict:
-    original = request = prompt(packet, local_date, snapshot=snapshot)
     with tempfile.TemporaryDirectory(prefix="daily-standup-") as directory:
+        workspace = Path(directory)
+        packet_path = workspace / "packet.json"
+        packet_path.write_text(startup_context.render(packet), encoding="utf-8")
+        request = prompt(packet, local_date, snapshot=snapshot, packet_path=packet_path)
+        original = workspace / "request.txt"
+        original.write_text(request, encoding="utf-8")
         for attempt in range(2):
-            path = Path(directory) / f"response-{attempt}.json"
+            path = workspace / f"response-{attempt}.json"
             attempt_id, model_input = composition_request(request, path)
             result = subprocess.run(
                 [str(ROUTER), "--entry", "print"], input=model_input, text=True,
@@ -1413,7 +1457,8 @@ def send_partial(moment: datetime, day: date, event_id: str, start: datetime | N
         "обещания_прежнего_выпуска остаются на сверку: сохрани их сроки без выводов об исполнении. "
         f"{SCHEDULED_STEPS} "
         "следы суток — по направлениям, если они даны; не_делаем_по_продуктам — указания владельца, "
-        "чего не писать в оперативке: соблюдай их и в пересказе следов. " + TRADES_STAY_OUT,
+        "чего не писать в оперативке: соблюдай их и в пересказе следов. "
+        f"{JOB_NEWS_GUIDANCE} {TRADES_STAY_OUT}",
         facts, moment, event_id=event_id, selected_by="daily_partial",
         daily_edition=edition, prepare_daily=prepare)
     if delivery.get("action") != "send":
@@ -1509,7 +1554,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--previous-plan", type=Path, help="Saved product-owned extraction of latest legacy daily")
+    parser.add_argument("--check-response", nargs=2, type=Path, metavar=("PACKET", "RESPONSE"))
+    parser.add_argument("--snapshot", type=Path, help="Snapshot to use with --check-response")
     args = parser.parse_args()
+    if args.check_response:
+        packet_path, response = args.check_response
+        packet = json.loads(packet_path.read_text(encoding="utf-8"))
+        activity = response_activity(packet, args.snapshot)
+        data = file_composition(response, packet, activity, snapshot=args.snapshot)
+        check_job_news(data, packet)
+        print("OK")
+        return 0
+    if args.snapshot is not None:
+        parser.error("--snapshot requires --check-response")
     result = maybe_send(force=args.force, legacy_path=args.previous_plan)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("action") in {"send", "skip"} else 1

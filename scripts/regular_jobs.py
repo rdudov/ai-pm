@@ -27,7 +27,7 @@ def summarize(rows: list[dict], config: dict, moment: datetime) -> dict:
     findings = {f"{unit}: Main process exited, code=exited, status={code}/"
                 for code in config.get('findings_exit_status', [])}
     reported = False
-    failure_since = None
+    failure_since = last_failure = None
     last_success = None
     episodes = []
     for row in sorted(rows, key=lambda row: int(row['__REALTIME_TIMESTAMP'])):
@@ -45,13 +45,16 @@ def summarize(rows: list[dict], config: dict, moment: datetime) -> dict:
         if message.startswith(f"{unit}: Failed with result ") or message.startswith(f'Failed to start {unit} '):
             if failure_since is None:
                 failure_since = at
+            last_failure = at
         elif message == f'{unit}: Deactivated successfully.' or message.startswith(f'Finished {unit} '):
             if failure_since is not None:
-                episodes.append({'since': failure_since.isoformat(), 'until': at.isoformat()})
-                failure_since = None
+                episodes.append({'since': failure_since.isoformat(), 'until': at.isoformat(),
+                                 'last_failure': last_failure.isoformat()})
+                failure_since = last_failure = None
             last_success = at
     if failure_since is not None:
-        episodes.append({'since': failure_since.isoformat(), 'until': None})
+        episodes.append({'since': failure_since.isoformat(), 'until': None,
+                         'last_failure': last_failure.isoformat()})
     return {'id': config['id'], 'title': config['title'], 'source': config['source'],
             'state': 'failed' if failure_since else ('ok' if last_success else 'unknown'),
             'last_success': last_success.isoformat() if last_success else None,
@@ -92,17 +95,30 @@ def required_news(jobs: list[dict], previous_at: str | None) -> list[str]:
     facts = []
     for job in jobs:
         if job['state'] == 'unknown':
-            facts.append(f"{job['title']}: состояние неизвестно, журнал недоступен")
-            continue
+            facts.append(f"{job['title']}: состояние неизвестно, "
+                         + job.get('reason', 'журнал недоступен'))
         now = datetime.fromisoformat(job['observed_at'])
         for episode in job['episodes']:
             start = datetime.fromisoformat(episode['since'])
             end = datetime.fromisoformat(episode['until']) if episode['until'] else None
-            duration = (end or now) - start
-            if duration <= timedelta(days=1) or (end and cutoff and end <= cutoff):
+            last = datetime.fromisoformat(episode.get('last_failure', episode['since']))
+            if end and cutoff and end <= cutoff:
                 continue
-            days = duration.days
-            facts.append(f"{job['title']}: сбой {days} дн.; " + (('теперь работает' if job['state'] == 'ok' else 'восстановлено; новый сбой') if end else 'продолжается'))
+            if last - start > timedelta(days=1):
+                if end:
+                    status = {'failed': 'восстановлено; новый сбой', 'ok': 'теперь работает'}.get(
+                        job['state'], 'восстановлено')
+                else:
+                    status = 'серия продолжается, восстановления пока не видно'
+                    if reason := job.get('reason'):
+                        status += f' ({reason})'
+                dates = f'{start:%d.%m.%Y}–{last:%d.%m.%Y}'
+                facts.append(f"{job['title']}: повторные отказы {dates}; {status}")
+            elif end is None and (now - start > timedelta(days=1) or job.get('reason')):
+                reason = job.get('reason')
+                details = f' ({reason})' if reason else ''
+                facts.append(f"{job['title']}: запуск {last:%d.%m.%Y} завершился сбоем{details}; "
+                             "длительность не установлена")
     # Multiple jobs share a news row, preserving every mandatory fact. If even
     # three bounded rows cannot hold them, composition refuses instead of hiding.
     groups = []
