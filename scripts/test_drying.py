@@ -29,13 +29,13 @@ def wake(moment: datetime, previous: dict | None = None) -> dict:
 
 
 def test_first_drying_wakes_on_saturday_with_the_planned_subsystem_once() -> None:
-    friday = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
-    assert wake(friday) == {}
-    saturday = datetime(2027, 1, 2, 7, 20, tzinfo=timezone.utc)  # 10:20 in Moscow
+    assert wake(datetime(2027, 1, 1, 12, tzinfo=timezone.utc)) == {}
+    assert wake(datetime(2027, 1, 2, 8, 40, tzinfo=timezone.utc)) == {}
+    saturday = datetime(2027, 1, 2, 9, 20, tzinfo=timezone.utc)  # 10:20 in the standup zone
     record = wake(saturday)
     assert record["proposal"] == "memory" and "drying" in record["event"]
     assert record["edits"] == {"memory": 2, "robot": 3}
-    assert wake(datetime(2027, 1, 2, 9, tzinfo=timezone.utc), record) is record
+    assert wake(datetime(2027, 1, 2, 11, tzinfo=timezone.utc), record) is record
     assert drying.next_run(saturday, CONF, record) == datetime(
         2027, 1, 9, 10, tzinfo=drying.daily_standup.LOCAL_ZONE)
 
