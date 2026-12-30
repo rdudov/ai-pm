@@ -145,5 +145,42 @@
         "pythonpath": "/opt/projects/robot/src"
       }
     }
+  },
+  "drying": {
+    "comment": "Saturday drying (scripts/drying.py, skill drying), run by the process tick on the first firing at or after weekday/hour (5 = Saturday). subsystems is the one list of subsystems with their lifetime (long: dried; short: one-off experiment or research) and where their code is: host is a server_sweep host, paths narrows git log inside the repository. planned names the subsystem for a given local date.",
+    "weekday": 5,
+    "hour": 10,
+    "planned": {
+      "2027-01-02": "memory"
+    },
+    "subsystems": [
+      {
+        "name": "memory",
+        "lifetime": "long",
+        "code": [
+          {
+            "host": "prod",
+            "path": "/opt/projects/core",
+            "paths": [
+              "core/memory"
+            ]
+          }
+        ]
+      },
+      {
+        "name": "core",
+        "lifetime": "long",
+        "code": [
+          {
+            "host": "prod",
+            "path": "/opt/projects/core"
+          }
+        ]
+      },
+      {
+        "name": "experiment",
+        "lifetime": "short"
+      }
+    ]
   }
 }

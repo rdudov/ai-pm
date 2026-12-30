@@ -34,6 +34,15 @@ def no_real_sweep(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_drying(request, monkeypatch):
+    """A tick under test never reads Git history on the installation's machines."""
+    if request.module.__name__ == "test_drying":
+        return
+    import drying
+    monkeypatch.setattr(drying, "maybe_wake", lambda moment, previous: previous or {})
+
+
+@pytest.fixture(autouse=True)
 def private_content(tmp_path, monkeypatch):
     """A test never writes the installation's own content.
 

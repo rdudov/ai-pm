@@ -74,6 +74,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_budget  # noqa: E402
 import daily_standup  # noqa: E402
+import drying  # noqa: E402
 import goal_session  # noqa: E402  (обращения только в рантайме: импорт взаимный)
 import outbound  # noqa: E402
 import product_goal  # noqa: E402
@@ -1470,6 +1471,12 @@ def main() -> int:
                 args.thread, "sweep", about, facts, moment,
                 event_id=event_id, selected_by="server_sweep"))
 
+    # Saturday drying rides the same timer and wakes the product once a week
+    # with a proposed subsystem; the `drying` skill says what to do with it.
+    drying_result = stored.get("drying")
+    if args.thread == "process" and not args.dry_run:
+        drying_result = drying.maybe_wake(moment, previous=stored.get("drying"))
+
     # Spend on the model keys outside the products' own logs, and a low
     # balance under the running products, wake the product owner the same way.
     spend_result = stored.get("spend_watch")
@@ -1506,6 +1513,9 @@ def main() -> int:
     if (args.thread == "process" and spend_result and spend_result.get("at") == now
             and spend_result.get("event")):
         events.append(spend_result["event"])
+    if (args.thread == "process" and drying_result and drying_result.get("at") == now
+            and drying_result.get("event")):
+        events.append(drying_result["event"])
 
     # Before the idle test and before the wake-up decision: a goal is the memory
     # this process does not have, and «что стоит по цели» is a reason to wake up
@@ -1586,6 +1596,7 @@ def main() -> int:
             "daily_standup": daily_result,
             "server_sweep": sweep_result,
             "spend_watch": spend_result,
+            "drying": drying_result,
             # What this check saw and what came of it, at the moment of the
             # check. When the *next* one falls is deliberately not here: this
             # process is the service paired with the timer, so the only instant
