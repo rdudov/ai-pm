@@ -179,6 +179,20 @@ def test_the_first_file_continues_the_numbering_of_the_archive(store: Path):
     assert plan["read_through"] == "2026-10-26T00:00:00+00:00"
 
 
+def test_the_limit_bounds_what_the_author_wrote(store: Path):
+    # The publisher's own unread-task set does not eat the author's limit.
+    archive = memory.revisions_dir(store)
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "000001.json").write_text(json.dumps(
+        {"revision": 1, "accepted_at": "2026-12-31T00:00:00+00:00",
+         "read_through": "2026-10-26T00:00:00+00:00",
+         "unread_tasks": list(range(1000, 1600))}))
+    memory.publish_plan({"now": ["я" * 5_000]}, base=store, expect_revision=1)
+    assert len(memory.current_plan(store)["unread_tasks"]) == 600
+    with pytest.raises(memory.ContentError):
+        memory.publish_plan({"now": ["я" * 6_001]}, base=store, expect_revision=2)
+
+
 @pytest.mark.parametrize("queue", [[1, 1], ["1"], [0], [True], "1"])
 def test_the_queue_is_a_list_of_task_numbers(store: Path, queue):
     with pytest.raises(memory.ContentError):

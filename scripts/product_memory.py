@@ -585,6 +585,18 @@ PLAN_TASK_FIELDS = ("queue", "held")
 PLAN_META = ("revision", "replaces", "accepted_at")
 
 
+def authored_size(plan: dict) -> int:
+    """Characters of what the plan's author wrote, the part MAX_PLAN_CHARS bounds.
+
+    The unread-task set and the read boundary are computed by the publisher; the
+    author cannot shorten them. Counted in, they took a third of the limit on
+    01.01.2027 and left the plan at 5999 of 6000 characters, written in fragments.
+    """
+    return len(json.dumps({key: value for key, value in plan.items()
+                           if key not in (*PLAN_META, "read_through", "unread_tasks")},
+                          ensure_ascii=False, separators=(",", ":")))
+
+
 def plan_dir(base: Path | None = None) -> Path:
     return (base or ROOT) / "plan"
 
@@ -778,10 +790,12 @@ def publish_plan(plan: dict, base: Path | None = None,
         document["revision"] = latest + 1
         document["replaces"] = latest or None
         document["accepted_at"] = now()
-        # The limit is on content; the file is indented so that `git log -p`
-        # shows which decision moved.
-        require_current_size(json.dumps(document, ensure_ascii=False, separators=(",", ":")),
-                             MAX_PLAN_CHARS, "plan")
+        # The limit is on what the author wrote; the file is indented so that
+        # `git log -p` shows which decision moved.
+        if authored_size(document) > MAX_PLAN_CHARS:
+            raise ContentError(f"plan: {authored_size(document)} символов > {MAX_PLAN_CHARS}; "
+                               "сократите текущее состояние, сохранив обязательства; "
+                               "запись отказана")
         _atomic_write(path, (json.dumps(document, ensure_ascii=False, indent=1) + "\n")
                       .encode("utf-8"))
         _commit_plan(base, document["revision"])
@@ -957,10 +971,8 @@ def check(base: Path | None = None) -> list[str]:
     except ContentError as error:
         problems.append(str(error))
         plan = None
-    if plan is not None:
-        size = len(json.dumps(plan, ensure_ascii=False, separators=(",", ":")))
-        if size > MAX_PLAN_CHARS:
-            problems.append(f"текущий план: {size} символов > {MAX_PLAN_CHARS}")
+    if plan is not None and authored_size(plan) > MAX_PLAN_CHARS:
+        problems.append(f"текущий план: {authored_size(plan)} символов > {MAX_PLAN_CHARS}")
     try:
         directions(base)
     except ContentError as error:
