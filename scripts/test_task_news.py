@@ -53,7 +53,8 @@ def running(tmp_path, monkeypatch):
     monkeypatch.setattr(tick, "persisted_process_inventory", lambda *a: {})
     monkeypatch.setattr(tick.goal_session, "watchdog", lambda *a, **kw: {"mode": "none"})
     monkeypatch.setattr(tick, "goal_watch", lambda *a: {
-        "transitions": [], "standing": [], "panel": [], "objects": [], "reminder": None})
+        "transitions": [], "standing": [], "panel": [], "heard": [], "objects": [],
+        "reminder": None})
     monkeypatch.setattr(outbound, "instruction_letter", lambda *a: None)
     monkeypatch.setattr(tick, "deliver_undelivered", lambda *a: [])
     monkeypatch.setattr(startup_context, "packet", lambda *a: {})
@@ -127,6 +128,24 @@ def test_short_run_reaches_actual_prompt_beyond_attention_cap_and_requires_outco
     assert run()[0] == 0
     assert engine.call_count == before
     assert json.loads(state_path.read_text())["task_news"]["tasks"]["115"]["last_outcome"]["outcome"]["kind"] == "impediment"
+
+
+def test_a_run_of_a_task_a_live_coordinator_leads_is_that_chats_news(running):
+    run, engine, report, root, _ = running
+    run()
+    report["led_by_coordinator"] = [115]
+    launch(root)
+    code, state = run()
+    assert code == 0 and not state["check"]["woke_owner"] and engine.call_count == 0
+    assert state["task_news"]["tasks"]["115"]["events"] == []
+    # The chat closed: the next run of the same task is the product's again,
+    # and the one the coordinator already heard is not replayed.
+    report["led_by_coordinator"] = []
+    launch(root, name="later")
+    code, state = run()
+    events = " ".join(state["check"]["events"])
+    assert state["check"]["woke_owner"] and "task:115:runs:later" in events
+    assert "task:115:runs:short" not in events
 
 
 @pytest.mark.parametrize("decision", ["rework", "approved", "refused"])

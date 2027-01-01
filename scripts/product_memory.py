@@ -18,13 +18,17 @@ The layout is a set of independent files, never one growing monolith:
       products/<slug>/snapshot.md          compact current state of one product
       products/<slug>/history/<record>.md  addressable decisions and reports
       products/<slug>/attachments/<name>   bytes, with a .sha256 beside them
-      plan/revisions/<000042>.json         one immutable file per revision
+      plan/plan.json                       the one current plan; its history
+                                           is `git log` of the local repo plan/
+      plan/observations.jsonl              measurements and moved checks
+      plan/revisions/<000042>.json         the archive of the old plan, frozen
       decisions/<record>.md                cross-product decisions
       archive/<date>/…                     the frozen predecessors
 
 Two product owners write at once, so nothing here is a read-modify-write of a
-shared file except under an explicit lock, and a new plan revision is claimed
-with O_EXCL: the loser of the race re-reads and merges instead of overwriting.
+shared file except under an explicit lock. A plan is published under that lock
+against the revision its author merged from: the loser of the race re-reads and
+merges instead of overwriting.
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Iterator
 
@@ -570,11 +575,27 @@ def records(product: str | None = None, base: Path | None = None) -> list[Path]:
 
 
 PLAN_FIELDS = ("headline", "now", "next", "outcome_links", "parallel", "paused",
-               "grounds", "contradictions")
+               "grounds", "contradictions", "queue", "held")
+# What automation acts on is stated by task number, never read out of prose:
+# `queue` is the order work may be started in, `held` is work that stands by a
+# decision and is not started or reported idle. The text fields explain them.
+PLAN_TASK_FIELDS = ("queue", "held")
+# Bookkeeping the publisher writes itself; a plan that differs only here is the
+# same decision and gets no revision.
+PLAN_META = ("revision", "replaces", "accepted_at")
+
+
+def plan_dir(base: Path | None = None) -> Path:
+    return (base or ROOT) / "plan"
+
+
+def plan_file(base: Path | None = None) -> Path:
+    return plan_dir(base) / "plan.json"
 
 
 def revisions_dir(base: Path | None = None) -> Path:
-    return (base or ROOT) / "plan" / "revisions"
+    """The archive of revisions written before the plan became one file."""
+    return plan_dir(base) / "revisions"
 
 
 def plan_revisions(base: Path | None = None) -> list[Path]:
@@ -590,13 +611,22 @@ def current_plan(base: Path | None = None) -> dict | None:
     None is «плана нет», and every caller must say that out loud instead of
     inventing an order from task statuses. A `planned` task is not a queue.
     """
-    files = plan_revisions(base)
-    if not files:
+    path = plan_file(base)
+    if not path.is_file():
         return None
     try:
-        return json.loads(files[-1].read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ContentError(f"текущая редакция плана не читается: {error}") from error
+
+
+def validate_task_fields(plan: dict) -> None:
+    for field in PLAN_TASK_FIELDS:
+        values = plan.get(field, [])
+        if (not isinstance(values, list) or len(set(values)) != len(values) or any(
+                not isinstance(value, int) or isinstance(value, bool) or value < 1
+                for value in values)):
+            raise ContentError(f"план: {field} — список разных номеров задач")
 
 
 def validate_outcome_links(plan: dict) -> dict[int, dict]:
@@ -656,6 +686,37 @@ def task_records(task_id: int) -> Iterator[Path]:
                 yield path
 
 
+def _archived_plan(base: Path) -> dict | None:
+    """The last revision of the archive, read once to start the one file."""
+    files = plan_revisions(base)
+    if not files:
+        return None
+    try:
+        return json.loads(files[-1].read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ContentError(f"последняя редакция архива не читается: {error}") from error
+
+
+def _git(directory: Path, *arguments: str) -> None:
+    result = subprocess.run(["git", "-C", str(directory), *arguments],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        raise ContentError(f"план: git {arguments[0]}: "
+                           f"{(result.stderr or result.stdout).strip()}")
+
+
+def _commit_plan(base: Path, revision: int) -> None:
+    """History of the plan is the local repository around its one file."""
+    directory = plan_dir(base)
+    if not (directory / ".git").exists():
+        _git(directory, "init", "-q")
+        _git(directory, "config", "user.name", "product-owner")
+        _git(directory, "config", "user.email", "product-owner@localhost")
+        (directory / ".gitignore").write_text("*\n!plan.json\n!.gitignore\n")
+    _git(directory, "add", "plan.json", ".gitignore")
+    _git(directory, "commit", "-q", "-m", f"редакция {revision}")
+
+
 def publish_plan(plan: dict, base: Path | None = None,
                  expect_revision: int | None = None) -> Path:
     """Publish the next revision, or refuse because someone else published one.
@@ -664,62 +725,83 @@ def publish_plan(plan: dict, base: Path | None = None,
     published in the meantime, this raises `PlanConflict` and the caller re-reads
     and merges again. It never wins by overwriting: a lost decision is exactly
     the failure the user described.
+
+    A plan equal to the current one is the same decision: nothing is written and
+    no revision appears. A measurement is not a decision either; it goes to
+    `observe`.
     """
     base = base or ROOT
-    directory = revisions_dir(base)
-    directory.mkdir(parents=True, exist_ok=True)
-    existing = plan_revisions(base)
-    latest = int(existing[-1].stem) if existing else 0
-    if expect_revision is not None and expect_revision != latest:
-        raise PlanConflict(
-            f"план сдвинулся: вы сводили от редакции {expect_revision}, "
-            f"текущая — {latest}; перечитайте и сведите заново")
-    document = dict(plan)
-    previous = current_plan(base)
-    # Old grounds remain in immutable revisions. Repeating them does not make
-    # them grounds for a new decision. Current pauses/rights belong in paused/now.
-    old_grounds = (previous or {}).get("grounds", [])
-    document["grounds"] = [value for value in document.get("grounds", [])
-                          if value not in old_grounds]
-    document["revision"] = latest + 1
-    document["replaces"] = latest or None
-    document["accepted_at"] = now()
-    document.setdefault("read_through", (previous or {}).get(
-        "read_through", (previous or {}).get("accepted_at", document["accepted_at"])))
-    # Removing a finished result from the plan must not erase its unread task
-    # artifacts. Keep their bounded address set until the complete prefix is read.
-    old_boundary = (previous or {}).get("read_through", (previous or {}).get("accepted_at"))
-    # A caller may advance this only after reading the complete prefix. Merely
-    # publishing a plan, seeing a manifest or reading one event never does so.
-    try:
-        read_through = datetime.fromisoformat(document["read_through"])
-        if read_through.tzinfo is None or read_through > datetime.now(timezone.utc):
-            raise ValueError("invalid read boundary")
-    except (TypeError, ValueError) as error:
-        raise ContentError("план: неверная граница read_through") from error
-    retained = (set((previous or {}).get("unread_tasks", [])) |
-                {task for link in (previous or {}).get("outcome_links", [])
-                 for task in link.get("tasks", [])})
-    if old_boundary and read_through > datetime.fromisoformat(old_boundary):
-        retained = {task for task in retained if any(
-            path.stat().st_mtime > read_through.timestamp()
-            for path in task_records(task))}
-    document["unread_tasks"] = sorted(retained | {
-        task for link in document.get("outcome_links", []) for task in link.get("tasks", [])})
-    for field in PLAN_FIELDS:
-        document.setdefault(field, [] if field != "headline" else "")
-    validate_outcome_links(document)
-    path = directory / f"{latest + 1:06d}.json"
-    payload = json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n"
-    require_current_size(payload, MAX_PLAN_CHARS, "plan")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    try:
-        handle = os.open(path, flags, 0o644)
-    except FileExistsError as error:
-        raise PlanConflict(
-            f"редакция {latest + 1} уже занята другим продактом") from error
-    with os.fdopen(handle, "w", encoding="utf-8") as stream:
-        stream.write(payload)
+    with _Lock(base):
+        previous = current_plan(base) or _archived_plan(base)
+        latest = int((previous or {}).get("revision") or 0)
+        if expect_revision is not None and expect_revision != latest:
+            raise PlanConflict(
+                f"план сдвинулся: вы сводили от редакции {expect_revision}, "
+                f"текущая — {latest}; перечитайте и сведите заново")
+        document = dict(plan)
+        # Old grounds remain in history. Repeating them does not make them
+        # grounds for a new decision. Current pauses/rights belong in paused/now.
+        old_grounds = (previous or {}).get("grounds", [])
+        document["grounds"] = [value for value in document.get("grounds", [])
+                              if value not in old_grounds]
+        document.setdefault("read_through", (previous or {}).get(
+            "read_through", (previous or {}).get("accepted_at", now())))
+        # Removing a finished result from the plan must not erase its unread task
+        # artifacts. Keep their bounded address set until the complete prefix is read.
+        old_boundary = (previous or {}).get("read_through", (previous or {}).get("accepted_at"))
+        # A caller may advance this only after reading the complete prefix. Merely
+        # publishing a plan, seeing a manifest or reading one event never does so.
+        try:
+            read_through = datetime.fromisoformat(document["read_through"])
+            if read_through.tzinfo is None or read_through > datetime.now(timezone.utc):
+                raise ValueError("invalid read boundary")
+        except (TypeError, ValueError) as error:
+            raise ContentError("план: неверная граница read_through") from error
+        retained = (set((previous or {}).get("unread_tasks", [])) |
+                    {task for link in (previous or {}).get("outcome_links", [])
+                     for task in link.get("tasks", [])})
+        if old_boundary and read_through > datetime.fromisoformat(old_boundary):
+            retained = {task for task in retained if any(
+                path.stat().st_mtime > read_through.timestamp()
+                for path in task_records(task))}
+        document["unread_tasks"] = sorted(retained | {
+            task for link in document.get("outcome_links", []) for task in link.get("tasks", [])})
+        for field in PLAN_FIELDS:
+            document.setdefault(field, [] if field != "headline" else "")
+        validate_outcome_links(document)
+        validate_task_fields(document)
+        path = plan_file(base)
+        if previous is not None and path.is_file() and all(
+                document.get(key) == previous.get(key)
+                for key in set(document) | set(previous) if key not in PLAN_META):
+            return path
+        document["revision"] = latest + 1
+        document["replaces"] = latest or None
+        document["accepted_at"] = now()
+        # The limit is on content; the file is indented so that `git log -p`
+        # shows which decision moved.
+        require_current_size(json.dumps(document, ensure_ascii=False, separators=(",", ":")),
+                             MAX_PLAN_CHARS, "plan")
+        _atomic_write(path, (json.dumps(document, ensure_ascii=False, indent=1) + "\n")
+                      .encode("utf-8"))
+        _commit_plan(base, document["revision"])
+    return path
+
+
+def observe(text: str, product: str | None = None, base: Path | None = None) -> Path:
+    """Append one measurement or moved check to the observation journal.
+
+    Disk usage, the state of a service, a check moved to a later time: facts of
+    the moment that change nothing in the order of work. Written here, they stop
+    producing plan revisions that nobody reads.
+    """
+    if not text.strip():
+        raise ContentError("наблюдение: пустой текст")
+    path = plan_dir(base) / "observations.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"at": now(), "product": product, "text": text.strip()}
+    with _Lock(base or ROOT), path.open("a", encoding="utf-8") as journal:
+        journal.write(json.dumps(row, ensure_ascii=False) + "\n")
     return path
 
 
@@ -802,6 +884,11 @@ def plan_text(plan: dict | None) -> str:
              "",
              "Главный результат:",
              f"  {plan.get('headline', '')}"]
+    for title, field in (("Очередь — номера задач по порядку запуска", "queue"),
+                         ("Задачи на паузе — не запускать и не считать простоем", "held")):
+        lines.append("")
+        lines.append(f"{title}: " + (", ".join(str(value) for value in plan.get(field) or [])
+                                     or "нет"))
     for title, field in (("Сейчас", "now"), ("Следом", "next"),
                          ("Параллельно разрешено", "parallel"),
                          ("На паузе", "paused"), ("Основания", "grounds"),
@@ -832,7 +919,7 @@ def checksums(base: Path | None = None) -> dict[str, str]:
     base = base or ROOT
     result: dict[str, str] = {}
     for path in sorted(base.rglob("*")):
-        if not path.is_file() or path.name == LOCK:
+        if not path.is_file() or path.name == LOCK or ".git" in path.parts:
             continue
         result[str(path.relative_to(base))] = hashlib.sha256(
             path.read_bytes()).hexdigest()
@@ -865,11 +952,15 @@ def check(base: Path | None = None) -> list[str]:
             actual = hashlib.sha256(path.read_bytes()).hexdigest()
             if stored != actual:
                 problems.append(f"вложение {path}: SHA-256 не совпал")
-    numbers = [int(p.stem) for p in plan_revisions(base)]
-    if numbers:
-        text = (revisions_dir(base) / f"{numbers[-1]:06d}.json").read_text()
-        if len(text) > MAX_PLAN_CHARS:
-            problems.append(f"текущий план: {len(text)} символов > {MAX_PLAN_CHARS}")
+    try:
+        plan = current_plan(base)
+    except ContentError as error:
+        problems.append(str(error))
+        plan = None
+    if plan is not None:
+        size = len(json.dumps(plan, ensure_ascii=False, separators=(",", ":")))
+        if size > MAX_PLAN_CHARS:
+            problems.append(f"текущий план: {size} символов > {MAX_PLAN_CHARS}")
     try:
         directions(base)
     except ContentError as error:
@@ -877,8 +968,6 @@ def check(base: Path | None = None) -> list[str]:
     for path in (base / "goals").glob("*.json"):
         if len(path.read_text()) > MAX_GOAL_CHARS:
             problems.append(f"цель {path.stem}: больше {MAX_GOAL_CHARS} символов")
-    if numbers and numbers != list(range(1, len(numbers) + 1)):
-        problems.append(f"редакции плана идут с пропуском: {numbers}")
     problems.extend(legacy_divergence(base))
     return problems
 
@@ -925,6 +1014,9 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="целостность хранилища")
     parser.add_argument("--inventory", action="store_true", help="что лежит в хранилище")
     parser.add_argument("--plan", action="store_true", help="текущая редакция плана")
+    parser.add_argument("--observe", metavar="ТЕКСТ",
+                        help="записать замер или перенос проверки в журнал наблюдений")
+    parser.add_argument("--product", metavar="SLUG", help="продукт замера")
     parser.add_argument("--checksums", action="store_true", help="SHA-256 всех файлов")
     args = parser.parse_args()
     base = args.root or ROOT
@@ -943,6 +1035,13 @@ def main() -> int:
 
     if args.plan:
         print(plan_text(current_plan(base)))
+        return 0
+    if args.observe is not None:
+        try:
+            print(f"записано: {observe(args.observe, args.product, base)}")
+        except ContentError as exc:
+            print(exc)
+            return 1
         return 0
     if args.checksums:
         for name, digest in checksums(base).items():

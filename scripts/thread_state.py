@@ -154,6 +154,25 @@ def run_projection(task: dict) -> dict | None:
     }
 
 
+def led_by_live_coordinator(task_dir: Path) -> bool:
+    """Whether the session this task was launched from is still open.
+
+    The task runner records the tmux pane a launch was typed from and types the
+    end of every run into it (`.runner/wake-target.json`, `coordinator_wake`).
+    While the pane's own process lives, that chat leads the task and hears its
+    events first; waking the product about them too would put a second owner on
+    the same event. A pid started after the record is a recycled one.
+    """
+    target = observer.read_json(task_dir / ".runner" / "wake-target.json")
+    try:
+        pid = int(target["pane_pid"])
+        recorded = datetime.fromisoformat(target["recorded_at"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return False
+    entry = observer.PROC / str(pid)
+    return entry.is_dir() and observer.process_started(entry) <= recorded
+
+
 def repo_projection(repo: dict) -> dict:
     """A repository, keyed by path the way this module's callers expect."""
     if not repo.get("present"):
@@ -226,6 +245,11 @@ def build(name: str) -> dict:
         "task_count": thread["task_count"],
         "task_catalog": [{"id": task["id"], "path": f"tasks/{task['dir']}"}
                          for task in thread["tasks"]],
+        # Tasks a live coordinator chat leads: their run ends, outcomes and the
+        # goals waiting on them are that chat's to answer, not the tick's.
+        "led_by_coordinator": sorted(
+            task["id"] for task in thread["tasks"]
+            if led_by_live_coordinator(REPO / "tasks" / task["dir"])),
         # Work with nothing holding it, so a wake-up can answer «что подхватить»
         # from the same observation the board answers it from, rather than by
         # reading the whole list again.

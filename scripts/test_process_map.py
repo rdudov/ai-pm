@@ -4240,30 +4240,17 @@ class TheWakeUpSeesTheQueueMove(unittest.TestCase):
         events, _, _ = tick.standing_events(report, tick.snapshot(report), {}, AT)
         self.assertEqual(events, [])
 
-    def test_the_same_queue_is_not_repeated_inside_the_interval(self):
+    def test_the_same_queue_is_said_once(self):
+        # The product that heard this queue has decided about it; the same
+        # queue a day later is not a new reason to call the model.
         report = self.report(pickup=[861])
         snap = tick.snapshot(report)
         first, reminder, _ = tick.standing_events(report, snap, {}, AT)
         self.assertEqual(len(first), 1)
-        again, _, _ = tick.standing_events(
-            report, snap, {"idle_reminder": reminder},
-            AT + timedelta(seconds=tick.IDLE_REMIND_SECONDS - 60))
-        self.assertEqual(again, [])
-
-    def test_the_interval_is_a_frequency_and_not_a_mute_button(self):
-        """«Дребезг лечится не молчанием, а разумной частотой.»
-
-        A queue that has not moved is said again once the interval has passed.
-        The failure this whole file repairs is silence, so the standing case is
-        the one that has to keep speaking.
-        """
-        report = self.report(pickup=[861])
-        snap = tick.snapshot(report)
-        _, reminder, _ = tick.standing_events(report, snap, {}, AT)
-        later, _, _ = tick.standing_events(
-            report, snap, {"idle_reminder": reminder},
-            AT + timedelta(seconds=tick.IDLE_REMIND_SECONDS + 1))
-        self.assertEqual(len(later), 1)
+        for later in (timedelta(minutes=20), timedelta(days=1)):
+            again, _, _ = tick.standing_events(
+                report, snap, {"idle_reminder": reminder}, AT + later)
+            self.assertEqual(again, [])
 
     def test_a_queue_that_moved_is_news_at_the_next_tick(self):
         # Not «once an hour whatever happens»: a new startable task is a
@@ -4507,7 +4494,8 @@ def a_revision(**over) -> dict:
                      "1152 — на полке по слову пользователя, очередью не является"],
             "parallel": [], "paused": ["Переделка памяти клиента — на паузе "
                                        "с 2026-08-13 по слову пользователя"],
-            "grounds": [], "contradictions": []}
+            "grounds": [], "contradictions": [],
+            "queue": [1082, 1121, 1136, 1138], "held": [1152]}
     plan.update(over)
     return plan
 
@@ -4535,7 +4523,7 @@ class ThePlanOwnsTheQueue(unittest.TestCase):
     def test_the_queue_keeps_the_order_of_the_revision(self):
         queue = self.projection(a_revision())["queue"]
         self.assertEqual([[t["id"] for t in entry["tasks"]] for entry in queue],
-                         [[1082], [1121], [1136, 1138]])
+                         [[1082], [1121], [1136], [1138]])
 
     def test_each_now_result_keeps_its_tasks_and_next_transition(self):
         projection = self.projection(a_revision(
@@ -4576,25 +4564,30 @@ class ThePlanOwnsTheQueue(unittest.TestCase):
         with self.assertRaises(product_memory.ContentError):
             self.projection(a_revision(outcome_links=[{"now": 1, "next": [99]}]))
 
-    def test_a_queue_written_one_task_to_a_line_is_read_by_name(self):
-        """Приёмочное условие 3: порядок совпадает с редакцией поимённо.
+    def test_punctuation_in_the_text_does_not_move_the_queue_or_a_pause(self):
+        """Готово, когда: «изменение пунктуации в плане не меняет очередь».
 
-        Так план и пишется с редакции 34 — одна строка называет одну задачу, — и
-        читать порядок из прозы внутри строки («после неё 1054, затем 1067») коду
-        не приходится: этого он и не умеет, и уметь не должен.
+        До этапа 9 очередь и паузы читались из прозы по тире в начале строки, и
+        пропущенного тире хватило, чтобы пауза не распозналась. Теперь их держат
+        номера в `queue` и `held`, а текст только объясняет.
         """
-        queue = self.projection(a_revision(next=[
-            "**1121 — идёт прямо сейчас.** Круг исправления автором.",
-            "**1136 — числа по портфелю. Следующая после 1121.**",
-            "**1138 — новый контракт биржи. После 1136.**"]))["queue"]
-        self.assertEqual([[t["id"] for t in entry["tasks"]] for entry in queue],
-                         [[1121], [1136], [1138]])
+        with_dashes = self.projection(a_revision())
+        without = self.projection(a_revision(
+            next=["1082 engine-круг первое условие цели 0002",
+                  "1121: первый живой запуск Продукт с реальными заявками",
+                  "1136/1138 числа по портфелю, новый контракт биржи",
+                  "1152 на полке по слову пользователя"],
+            paused=["Переделка памяти клиента на паузе с 2026-08-13"]))
+        for number in (1082, 1121, 1136, 1138, 1152):
+            self.assertEqual(
+                {key: state.plan_place_of(without, number)[key] for key in ("role", "position")},
+                {key: state.plan_place_of(with_dashes, number)[key] for key in ("role", "position")},
+                number)
+        self.assertEqual(state.plan_place_of(without, 1152)["role"], "paused")
 
-    def test_a_line_that_says_it_is_not_a_queue_stands_in_the_backlog(self):
-        # План пишет это своими словами и в том же поле; признак — слова строки,
-        # и они печатаются рядом, чтобы вывод можно было опровергнуть чтением.
+    def test_held_tasks_stand_in_the_backlog_by_number(self):
         backlog = self.projection(a_revision())["backlog"]
-        self.assertEqual([entry["field"] for entry in backlog], ["next", "paused"])
+        self.assertEqual([entry["field"] for entry in backlog], ["held"])
         self.assertEqual([t["id"] for t in backlog[0]["tasks"]], [1152])
         self.assertTrue(all(entry["kind"] == "paused" for entry in backlog))
 
@@ -4606,7 +4599,7 @@ class ThePlanOwnsTheQueue(unittest.TestCase):
 
     def mixed_revision(self):
         """Редакция, в которой номера стоят и предметом, и ссылкой, и попутно."""
-        return a_revision(next=[
+        return a_revision(queue=[], held=[], next=[
             "754 — окончание прогона ведёт к следующему шагу; 1090 больше не держит",
             "Клиент — 1152 и переделка памяти остаются бэклогом: порядок "
             "1150 → 1151 → 1152",
@@ -4619,22 +4612,15 @@ class ThePlanOwnsTheQueue(unittest.TestCase):
             {"id": 1150, "title": "Раз", "status": "planned"},
             {"id": 1151, "title": "Два", "status": "planned"}])
 
-    def test_a_number_that_is_a_reference_is_not_the_subject_of_the_line(self):
-        """Порядок очереди читается только из явной позиции — и ниоткуда больше.
+    def test_a_line_of_text_assigns_no_place(self):
+        """Номер в строке `next` или `paused` — объяснение, а не место в очереди.
 
-        Признак «любое число строки, которое знает каталог» снят кругом 1
-        независимого ревью. Здесь он остаётся снятым ровно там, где ложная связь
-        переставляет работы: в очереди. «754 — …; 1090 больше не держит» отдаёт
-        очереди 754 и не отдаёт 1090, а строка, начинающаяся со слова, не отдаёт
-        очереди никого.
+        «754 — …; 1090 больше не держит» и «Клиент — 1152 … остаются бэклогом»
+        при пустых `queue` и `held` никого не ставят в очередь и никого не держат.
         """
         projection = self.mixed()
-        self.assertEqual([[t["id"] for t in e["tasks"]] for e in projection["queue"]],
-                         [[754]])
-        self.assertEqual([[t["id"] for t in e["tasks"]] for e in projection["backlog"]],
-                         [[], []])
-        # 1090 названа строкой очереди — и это всё, что о ней сказано: места в
-        # очереди у неё нет, области она не меняет и стоящей не объявлена.
+        self.assertEqual((projection["queue"], projection["backlog"]), ([], []))
+        self.assertEqual(state.plan_place_of(projection, 754)["role"], "named")
         named_only = state.plan_place_of(projection, 1090)
         self.assertEqual(named_only["role"], "mentioned")
         self.assertIsNone(named_only["position"])
@@ -4662,41 +4648,17 @@ class ThePlanOwnsTheQueue(unittest.TestCase):
             self.assertEqual(state.board_area("planned", ["idle"], False, None,
                                               plan_role=place["role"]), "pickup")
 
-    def test_a_line_names_what_it_names_apart_from_its_subject(self):
-        # Предмет и упоминание различимы в данных, а не в чтении глазами: по
-        # первому решается место задачи, по второму — ничего, кроме того, что
-        # план эту задачу называет.
-        backlog = self.mixed()["backlog"]
-        self.assertEqual([[t["id"] for t in e["tasks"]] for e in backlog], [[], []])
-        self.assertEqual([[t["id"] for t in e["also"]] for e in backlog],
-                         [[1152, 1150, 1151], [1121, 1136]])
-        self.assertIn("названы в строке, но не её предметом", backlog[0]["checked"])
-
-    def test_the_queue_beats_a_line_that_also_holds_the_same_task(self):
+    def test_the_queue_beats_a_pause_of_the_same_task(self):
         """Противоречие внутри редакции не решается молча.
 
-        Редакция 32 держала обе строки сразу — «после неё 1054, затем 1067» и
-        «1054 и 1067 — на полке», — и доска молча выбрала вторую, показав
-        бэклогом работу, которую пользователь только что снял с полки. Побеждает
-        более конкретное утверждение, а вторая строка остаётся видна. Спорят
-        только строки, для которых эта задача — предмет: упоминание ни с чем не
-        спорит, потому что ничего и не утверждает.
+        Номер и в `queue`, и в `held`: побеждает очередь — она конкретнее, — а
+        пауза остаётся видна рядом как спор.
         """
-        plan = a_revision(next=[
-            "1121 — первый живой запуск Продукт с реальными заявками",
-            "1121 — остаётся бэклогом по слову пользователя, очередью не является",
-            "Клиент — 1152 остаётся бэклогом: порядок 1121 → 1136",
-        ])
-        projection = self.projection(plan)
+        projection = self.projection(a_revision(queue=[1121, 1136], held=[1121]))
         place = state.plan_place_of(projection, 1121)
         self.assertEqual((place["role"], place["position"]), ("queue", 1))
         self.assertEqual([other["role"] for other in place["conflict"]], ["paused"])
-        self.assertIn("остаётся бэклогом по слову пользователя",
-                      place["conflict"][0]["line"])
         self.assertEqual([c["id"] for c in projection["conflicts"]], [1121])
-        # 1136 третья строка называет, а очередь её не ставит: это упоминание, и
-        # ни спором, ни паузой оно не становится.
-        self.assertEqual(state.plan_place_of(projection, 1136)["role"], "mentioned")
 
     def test_a_task_the_plan_names_is_not_said_to_be_unmentioned(self):
         """«План о ней не говорит» — утверждение, и оно обязано быть верным.
@@ -4706,23 +4668,12 @@ class ThePlanOwnsTheQueue(unittest.TestCase):
         читается — им распоряжается строгий предмет, — но и сказать, что план о
         них молчит, доска не может.
         """
-        projection = self.projection(a_revision(next=[
+        projection = self.projection(a_revision(queue=[1121], next=[
             "1121 — идёт прямо сейчас; после неё 1136, затем 1138"]))
         for number in (1136, 1138):
             place = state.plan_place_of(projection, number)
             self.assertEqual(place["role"], "mentioned")
             self.assertIn("места ей эта строка не назначает", place["src"])
-        self.assertEqual([[t["id"] for t in e["also"]] for e in projection["queue"]],
-                         [[1136, 1138]])
-
-    def test_a_line_without_a_subject_number_stands_by_its_text_alone(self):
-        # «Статья „ИИ-продакт“ — раздел про расход токенов…» задачи не имеет, и
-        # придумывать ей задачу нельзя: строка стоит своим текстом.
-        entry = self.projection(a_revision(
-            next=["Статья «ИИ-продакт» — раздел про расход токенов отправлен "
-                  "пользователю 2026-08-13"]))["queue"][0]
-        self.assertEqual(entry["tasks"], [])
-        self.assertIn("строка начинается не с номера задачи", entry["checked"])
 
     def test_what_the_revision_never_names_is_said_to_be_unnamed_and_no_more(self):
         projection = self.projection(a_revision())
@@ -4737,7 +4688,7 @@ class ThePlanOwnsTheQueue(unittest.TestCase):
         # 1082 закрыта, поэтому никого не держит и в списке «перед ней» её нет.
         self.assertEqual(state.plan_place_of(projection, 1121)["ahead"], [])
         self.assertEqual(state.plan_place_of(projection, 1136)["ahead"], [1121])
-        self.assertEqual(state.plan_place_of(projection, 1138)["ahead"], [1121])
+        self.assertEqual(state.plan_place_of(projection, 1138)["ahead"], [1121, 1136])
 
     def test_no_revision_means_the_board_says_nothing_about_the_queue(self):
         # «Плана нет» — честный ответ. Выводить очередь из статусов нельзя, и
@@ -5151,7 +5102,8 @@ class TheWakeUpSeesTheQueueAndTheBacklog(unittest.TestCase):
             for status, paused, asked, area in cases:
                 with self.subTest(status=status, paused=paused, asked=asked):
                     plan = ThePlanOwnsTheQueue().projection(
-                        a_revision(now=[], next=[], parallel=[],
+                        a_revision(now=[], next=[], parallel=[], queue=[],
+                                   held=[100] if paused else [],
                                    paused=["100 — на паузе по слову пользователя"] if paused else []),
                         catalogue=[{"id": 100, "title": "Fixture", "slug": "100-fixture",
                                     "status": status}])

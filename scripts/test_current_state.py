@@ -33,12 +33,10 @@ def test_publish_preserves_unread_across_selective_reads_and_restart(tmp_path, m
         record = tmp_path / "products" / slug / "history" / "new.md"
         record.parent.mkdir(parents=True)
         record.write_text(slug)
-    before = first.read_bytes()
     second = memory.publish_plan(plan, expect_revision=1)
     reloaded = json.loads(second.read_text())
     assert reloaded["grounds"] == []
     assert reloaded["read_through"] == boundary
-    assert first.read_bytes() == before
     selected = startup.post_cursor(reloaded, products={"alpha"})
     assert len(selected) == 1 and "alpha" in selected[0]["source"]
     # Reading a source/manifest is not an acknowledgement, including after restart.
@@ -107,15 +105,13 @@ def test_read_prefix_keeps_newer_records_in_former_tasks(tmp_path, monkeypatch):
     memory.publish_plan({"now": ["different result"]}, expect_revision=1)
     old = memory.current_plan()
     assert old["unread_tasks"] == [101, 102]
-    old_bytes = (content / "plan/revisions/000002.json").read_bytes()
     memory.publish_plan({"read_through": prefix}, expect_revision=2)
-    current = json.loads((content / "plan/revisions/000003.json").read_text())
+    current = memory.current_plan()
     assert current["unread_tasks"] == [101]
     visible = {row["source"] for row in startup.post_cursor(current)}
     assert visible == {str(paths[101, "status.json"])}
     memory.publish_plan({"now": ["selective event read"]}, expect_revision=3)
     assert startup.post_cursor(memory.current_plan()) == startup.post_cursor(current)
-    assert (content / "plan/revisions/000002.json").read_bytes() == old_bytes
     memory.publish_plan({"read_through": "2026-01-04T00:00:00+00:00"}, expect_revision=4)
     assert memory.current_plan()["unread_tasks"] == []
 
@@ -374,8 +370,8 @@ def test_new_owner_wait_is_visible_without_claiming_an_unreviewed_source_change(
     source.write_text("New observation already reviewed by the owner")
     goals.wait(goal["id"], "Owner confirmed the new obstacle", "Verify the return", str(source))
     after = thread_tick.goal_watch("alpha", {"live_runs": []}, {"goals": before["panel"]}, moment)
-    assert after["transitions"] == [f"обновлено явное ожидание цели {goal['id']}; "
-                                     "источник подтверждён решением владельца"]
+    # The version the owner confirmed is not news to him.
+    assert after["transitions"] == []
     assert after["objects"] == after["standing"] == []
     assert after["panel"][0]["waiting"]["reason"] == "Owner confirmed the new obstacle"
     assert goals.load(goal["id"])["pause"]["reason"] == "Owner pause"
@@ -460,14 +456,11 @@ def test_wait_reason_covers_only_explicit_plan_bindings_and_keeps_window_checks(
     moment = datetime(2026, 1, 1, tzinfo=timezone.utc)
     events, reminder, _ = thread_tick.standing_events(report, thread_tick.snapshot(report), {}, moment, reasons)
     assert len(events) == 1 and "проверка условий" in events[0]
-    # Reuse the existing reminder clock: no new timer, and a future window is
-    # still reviewed after the interval even when its source bytes do not change.
-    again = thread_tick.standing_events(report, thread_tick.snapshot(report),
-                                       {"idle_reminder": reminder}, moment, reasons)[0]
-    assert again == []
-    later = moment + timedelta(seconds=thread_tick.IDLE_REMIND_SECONDS + 1)
-    assert thread_tick.standing_events(report, thread_tick.snapshot(report),
-                                      {"idle_reminder": reminder}, later, reasons)[0]
+    # Said once: unchanged bytes are no new reason; the wait's own review_at is
+    # what brings the window back.
+    for later in (moment, moment + timedelta(days=1)):
+        assert thread_tick.standing_events(report, thread_tick.snapshot(report),
+                                          {"idle_reminder": reminder}, later, reasons)[0] == []
     report["can_pick_up"].append({"id": 102})
     assert thread_tick.idle_reasons(report, {}, panel)[0]["code"] == "none_observed"
     report["can_pick_up"].pop()

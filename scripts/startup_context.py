@@ -100,8 +100,7 @@ def bounded_packet(value: dict, current_thread: str | None = None,
                    plan: dict | None = None, frozen_at: datetime | None = None) -> dict:
     """Reuse source manifests and page oversized unread inventories."""
     value = dict(value)
-    plan_path = (product_memory.revisions_dir() / f"{int(plan['revision']):06d}.json"
-                 if plan else None)
+    plan_path = product_memory.plan_file() if plan else None
     plan_source = str(plan_path) if plan_path else "python3 scripts/product_memory.py --plan"
     plan_ref = (file_reference(value["portfolio_plan"], plan_path) if plan_path else
                 reference(value["portfolio_plan"], plan_source))
@@ -377,8 +376,7 @@ def packet(current_thread: tuple[str, dict] | None = None) -> dict:
     observation = claude_product_owner.inspect_observation("print")
     if current_thread:
         name, report = current_thread
-        plan_path = (product_memory.revisions_dir() / f"{int(plan['revision']):06d}.json"
-                     if plan else None)
+        plan_path = product_memory.plan_file() if plan else None
         # Reuse the current owners' decisions, not an index that forces the
         # model to rediscover an unchanged wait in old task reports.
         value = {

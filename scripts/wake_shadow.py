@@ -92,9 +92,9 @@ def news_keys(news: dict) -> list[str]:
 
 def plan_revision() -> int | None:
     try:
-        files = product_memory.plan_revisions()
-        return int(files[-1].stem) if files else None
-    except (OSError, ValueError):
+        plan = product_memory.current_plan()
+        return int(plan["revision"]) if plan and plan.get("revision") else None
+    except (product_memory.ContentError, OSError, ValueError):
         return None
 
 

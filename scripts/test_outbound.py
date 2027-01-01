@@ -60,7 +60,7 @@ class FailedWakeStaysInTheServiceJournal(unittest.TestCase):
             mock.patch.object(tick, "build", return_value=self.report),
             mock.patch.object(tick, "runner_contract_alarm", return_value=([], None)),
             mock.patch.object(tick, "goal_watch", return_value={
-                "objects": [], "panel": [], "reminder": None,
+                "objects": [], "panel": [], "heard": [], "reminder": None,
                 "transitions": [], "standing": []}),
             mock.patch.object(tick.goal_session, "watchdog", return_value={"mode": "none"}),
             mock.patch.object(outbound, "instruction_letter", return_value=None),
@@ -207,8 +207,8 @@ class FailedWakeStaysInTheServiceJournal(unittest.TestCase):
             100, gap=gap, next_transition=next_transition)
         projected = product_goal.projection(opened)
         tick.goal_watch.return_value = {
-            "objects": [projected], "panel": [projected], "reminder": None,
-            "transitions": [], "standing": []}
+            "objects": [projected], "panel": [projected], "heard": [projected],
+            "reminder": None, "transitions": [], "standing": []}
         return opened
 
     def test_recorded_wait_and_silent_complete_without_a_letter(self):
@@ -308,7 +308,9 @@ class FailedWakeStaysInTheServiceJournal(unittest.TestCase):
                 self.assertNotIn("стоит без живой работы", " ".join(current["last_events"]))
                 self.assertEqual({str(p): p.read_bytes() for p in self.goals.rglob("*")
                                   if p.is_file() and p.name != product_goal.LOCK}, before)
-        self.assertEqual(self.engine.call_count, 2)
+        # Said once: the same window an hour later is no new reason; the wait's
+        # own review_at brings it back.
+        self.assertEqual(self.engine.call_count, 1)
         self.mail.assert_not_called()
 
     def test_observation_report_watches_explicit_return_paths_through_ordinary_ticks(self):

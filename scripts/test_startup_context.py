@@ -173,9 +173,8 @@ class HardInputBounds(unittest.TestCase):
         self.plan = {"revision": 1, "accepted_at": "2026-01-01T00:00:00+00:00",
                      "now": ["first user decision", "second user decision"],
                      "paused": ["third stays paused"]}
-        revisions = self.root / "plan" / "revisions"
-        revisions.mkdir(parents=True)
-        (revisions / "000001.json").write_text(json.dumps(self.plan))
+        (self.root / "plan").mkdir(parents=True)
+        (self.root / "plan" / "plan.json").write_text(json.dumps(self.plan))
         self.goal_path = self.root / "goals" / "1.json"
         self.goal_path.parent.mkdir()
         self.goal_path.write_text('{"id":"1","outcome":"current user words"}')
@@ -186,7 +185,6 @@ class HardInputBounds(unittest.TestCase):
         for patch in (
             mock.patch.object(startup.product_memory, "ROOT", self.root),
             mock.patch.object(startup.product_memory, "root", return_value=self.root),
-            mock.patch.object(startup.product_memory, "revisions_dir", return_value=revisions),
             mock.patch.object(startup.product_memory, "installation", return_value={
                 "threads": {"demo": {"products": ["demo"]}}}),
             mock.patch.object(startup.product_goal, "root", return_value=self.root / "goals"),
@@ -228,7 +226,7 @@ class HardInputBounds(unittest.TestCase):
     def test_growing_text_becomes_whole_openable_originals_without_mutation(self):
         huge = "полные слова пользователя 😺\n" * 60_000
         self.plan["grounds"] = [huge]
-        (self.root / "plan/revisions/000001.json").write_text(json.dumps(self.plan))
+        (self.root / "plan/plan.json").write_text(json.dumps(self.plan))
         self.value["portfolio_plan"] = startup.product_memory.plan_text(self.plan)
         self.value["product_snapshots"]["demo"]["sections"]["В работе"] = huge
         self.value["active_goals"][0]["outcome"] = huge

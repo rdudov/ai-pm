@@ -44,9 +44,12 @@ nothing was running, and neither a letter nor a line on the board appeared.
 The user asked why nothing was being done while the board showed nothing in
 progress. Standing idle with work available *is* the event.
 
-Chatter is answered with a rate, not with silence: the same reminder is not
-repeated inside `PRODUCT_OWNER_IDLE_REMIND_SECONDS`, and a queue that changed is
-news again immediately.
+The model is called only for a new reason: a change it has not confirmed, a
+failure, a lost letter, a deadline that arrived. A standing reminder is said once
+per signature and a queue that changed is news again immediately; a wait the
+product confirmed, its own new decision to wait, and the events of a task that a
+live coordinator chat leads do not wake it. The tick itself still runs every
+twenty minutes without the model, so a lost event is picked up by the next one.
 
 Whatever the tick decides, it records what it saw and what came of it in the
 direction's own state file. That record — not the prose of a woken agent — is
@@ -109,17 +112,14 @@ def route_diagnostics(stderr: str) -> list[str]:
             if line.startswith("product-owner: route selected;")]
 
 
-# How often the same standing reminder may be repeated. The tick itself runs
-# every twenty minutes, so this is the frequency of the *reminder*, not of the
-# observation: a queue that has not moved is said once an hour, and a queue that
-# moved is news at the next tick.
-IDLE_REMIND_SECONDS = tunable("PRODUCT_OWNER_IDLE_REMIND_SECONDS", 3600)
 # How often a durable goal standing with nothing live doing its work may be said
 # again. Shorter than the idle reminder on purpose: a goal under reinforced
 # control is problematic work the user asked to be *driven*, so one tick with
 # nothing happening on it is already news. One wake-up interval, so it is said
 # every tick the goal stands and never twice for the same tick.
 GOAL_REMIND_SECONDS = tunable("PRODUCT_OWNER_GOAL_REMIND_SECONDS", 1200)
+# How often the same broken runner contract is mailed again.
+ALARM_REMIND_SECONDS = tunable("PRODUCT_OWNER_ALARM_REMIND_SECONDS", 3600)
 # How long a finished task may hold a document nobody was shown before that
 # becomes an event. The user saw one stand over forty minutes, and then several
 # at once; half an hour is inside the span they were already unhappy about.
@@ -210,13 +210,16 @@ def persisted_process_inventory(report: dict, stored: dict) -> list[dict]:
     return stored.get("long_lived_processes", [])
 
 
-def transitions(previous: dict, current: dict) -> list[str]:
+def transitions(previous: dict, current: dict, led=()) -> list[str]:
+    """What changed since the previous tick; `led` — tasks a live coordinator
+    chat leads, whose run ends the runner already typed into that chat."""
     events = []
-    for task_id in sorted(set(previous.get("live", [])) - set(current["live"])):
+    led = set(led)
+    for task_id in sorted(set(previous.get("live", [])) - set(current["live"]) - led):
         events.append(f"прогон задачи {task_id} завершился")
-    for task_id in current["stale"]:
+    for task_id in [task_id for task_id in current["stale"] if task_id not in led]:
         events.append(f"задача {task_id} числится running, но процесс мёртв")
-    for task_id in sorted(set(current["blocked"]) - set(previous.get("blocked", []))):
+    for task_id in sorted(set(current["blocked"]) - set(previous.get("blocked", [])) - led):
         events.append(f"задача {task_id} перешла в blocked")
     observation = current.get(
         "long_lived_observation", {"available": True, "reason": None})
@@ -409,17 +412,20 @@ def deliver_undelivered(thread: str, title: str, report: dict,
 
 
 def repeatable(previous: dict | None, signature: str, now: datetime,
-               interval: int = IDLE_REMIND_SECONDS) -> bool:
+               interval: int | None = None) -> bool:
     """Whether a standing reminder may be said again.
 
-    Two guards, and the second one is why this is a frequency rather than a mute
-    button. The same queue is not repeated inside `IDLE_REMIND_SECONDS`; a queue
-    that changed is news at the very next tick. A missing or unreadable previous
-    record means «say it» — the failure mode this whole file is repairing is
-    silence, so the doubtful case is loud.
+    A changed signature is news at the very next tick, and a missing or
+    unreadable previous record means «say it»: the doubtful case is loud.
+    Without `interval` the same signature is said once: the product that heard
+    it has decided, and only a wake-up that actually happened consumes it (see
+    `record`). Goals pass an interval, because a standing goal the product has
+    not answered is news again every tick.
     """
     if not previous or previous.get("signature") != signature:
         return True
+    if interval is None:
+        return False
     try:
         last = datetime.fromisoformat(previous["at"])
     except (KeyError, TypeError, ValueError):
@@ -442,8 +448,8 @@ def standing_events(report: dict, current: dict, stored: dict,
     second. That area has been on the board since 783 and could wake nobody, so
     the user watched one entry pass forty minutes and then several appear at once.
 
-    Both are rate-limited rather than silenced, and the signature is the queue
-    itself: the same queue is not repeated inside `IDLE_REMIND_SECONDS`, and a
+    Both are said once per signature, and the signature is the queue itself:
+    the same queue is not repeated to a product that already heard it, and a
     queue that moved is news at the very next tick.
     """
     now = moment.isoformat()
@@ -474,8 +480,7 @@ def standing_events(report: dict, current: dict, stored: dict,
     return events, idle_reminder, held_reminder
 
 
-def goal_transitions(panel: list[dict], previous_goals: list[dict],
-                     moment: datetime) -> list[str]:
+def goal_transitions(panel: list[dict], previous_goals: list[dict]) -> list[str]:
     """Что изменилось в целях направления относительно прежней их записи."""
     previous = {str(goal.get("id")): goal for goal in previous_goals}
     seen = []
@@ -489,15 +494,15 @@ def goal_transitions(panel: list[dict], previous_goals: list[dict],
         if was is not None and was.get("state") != goal["state"]:
             seen.append(
                 f"цель {goal['id']} перешла из {was.get('state')} в {goal['state']}")
+        # Новость — только байты источника, которых продакт не подтверждал: не
+        # та версия, что записана в его решении ждать, и не та, что видел
+        # прошлый тик. Своё же новое решение ждать и наступивший срок новостью
+        # здесь не считаются: срок говорит `product_goal.standing`.
         if was is not None and goal.get("waiting"):
             old_hash = (was.get("waiting") or {}).get("current_source_sha256")
             new_hash = goal["waiting"].get("current_source_sha256")
-            if old_hash != new_hash:
-                if product_goal.waiting_unchanged(goal["waiting"], moment):
-                    seen.append(f"обновлено явное ожидание цели {goal['id']}; "
-                                "источник подтверждён решением владельца")
-                else:
-                    seen.append(f"изменился источник ожидания цели {goal['id']}")
+            if new_hash not in (old_hash, goal["waiting"].get("source_sha256")):
+                seen.append(f"изменился источник ожидания цели {goal['id']}")
     return seen
 
 
@@ -520,7 +525,10 @@ def goal_watch(thread: str, report: dict, stored: dict, moment: datetime) -> dic
     A store that cannot be read is said out loud rather than treated as «целей
     нет»: an unreadable goal is the case where silence costs the most.
     """
-    live_ids = {item["id"] for item in report["live_runs"]}
+    # A task a live coordinator chat leads is live work on its goal, exactly
+    # like a live run: the chat is what will answer its next event.
+    led = set(report.get("led_by_coordinator") or [])
+    live_ids = {item["id"] for item in report["live_runs"]} | led
     try:
         for goal in product_goal.active(thread):
             product_goal.apply_observed(goal["id"])
@@ -537,9 +545,10 @@ def goal_watch(thread: str, report: dict, stored: dict, moment: datetime) -> dic
     except (product_goal.GoalError, OSError, ValueError) as error:
         return {"transitions": [f"долговечные цели направления не читаются: {error}"],
                 "standing": [], "reminder": stored.get("goal_reminder"), "panel": [],
-                "objects": []}
+                "heard": [], "objects": []}
 
-    transitions_seen = goal_transitions(panel, stored.get("goals") or [], moment)
+    heard = [goal for goal in panel if not set(goal.get("waiting_on") or []) & led]
+    transitions_seen = goal_transitions(heard, stored.get("goals") or [])
 
     reminder = stored.get("goal_reminder")
     standing_now = []
@@ -556,7 +565,7 @@ def goal_watch(thread: str, report: dict, stored: dict, moment: datetime) -> dic
                and (product_goal.waiting_due(goal.get("waiting"), moment)
                     or set(goal.get("waiting_on") or []) & continuation_ids)]
     return {"transitions": transitions_seen, "standing": standing_now,
-            "reminder": reminder, "panel": panel, "objects": objects}
+            "reminder": reminder, "panel": panel, "heard": heard, "objects": objects}
 
 
 def session_leads(session: dict, standing_goals: list[dict]) -> tuple[bool, list[str]]:
@@ -1179,7 +1188,7 @@ def runner_contract_alarm(thread: str, stored: dict, moment: datetime,
         # identical one was announced an hour ago and then repaired.
         return [], None
     signature = json.dumps(sorted(item["text"] for item in violations))
-    if announce and repeatable(reminder, signature, moment):
+    if announce and repeatable(reminder, signature, moment, ALARM_REMIND_SECONDS):
         boundary = [item for item in violations if item.get("kind") == "product_review_boundary"]
         contract = [item for item in violations if item.get("kind") != "product_review_boundary"]
         facts = {"направление": thread}
@@ -1314,8 +1323,10 @@ def plan_block() -> str:
 {product_memory.plan_text(plan)}
 
 Направление на паузе не запускается, даже если очередь непуста; наличие
-`planned` разрешением не является. Если решение пользователя меняет порядок,
-сначала сохрани его запись и выпусти новую редакцию, потом отвечай.
+`planned` разрешением не является. Очередь и паузы задают номера в queue и held;
+текст их объясняет. Если решение меняет порядок, ответственного, срок или паузу,
+сначала сохрани его запись и выпусти новую редакцию, потом отвечай. Замер или
+перенос проверки — не решение: python3 scripts/product_memory.py --observe '<текст>'.
 """
 
 
@@ -1499,7 +1510,8 @@ def main() -> int:
             if daily_failure else None)
     long_lived_processes = persisted_process_inventory(report, stored)
 
-    events = transitions(previous, current) if previous else ["первый запуск треда"]
+    led = report.get("led_by_coordinator") or []
+    events = transitions(previous, current, led) if previous else ["первый запуск треда"]
     news = task_news.observe(report, stored.get("task_news", {}))
     events += task_news.events(news)
     if (current.get("daily_failure")
@@ -1566,8 +1578,11 @@ def main() -> int:
             "long_lived_processes": long_lived_processes,
             "long_lived_processes_observation": process_observation(report),
             "last_events": events, **standing,
-            "idle_reminder": idle_reminder,
-            "undelivered_reminder": held_reminder,
+            # Said once per signature, so only a wake-up that happened spends it;
+            # a held or failed one leaves the previous record to say it again.
+            "idle_reminder": idle_reminder if woke and not retry else stored.get("idle_reminder"),
+            "undelivered_reminder": (held_reminder if woke and not retry
+                                     else stored.get("undelivered_reminder")),
             # The durable goals of this direction, as the store holds them at the
             # moment of the check. Written whether or not an owner is woken, so
             # the board can show «что обещано пользователю и где это стоит»
@@ -1689,8 +1704,8 @@ def main() -> int:
         news=news, panel=goals["panel"],
         reminders={"idle": idle_reminder, "undelivered": held_reminder,
                    "goal": goals["reminder"]},
-        compare=lambda then, goals_then: transitions(then, current) + goal_transitions(
-            goals["panel"], goals_then, moment))
+        compare=lambda then, goals_then: transitions(then, current, led) + goal_transitions(
+            goals["heard"], goals_then))
 
     environment = {**os.environ, "IS_SANDBOX": "1", "TASK_AGENT_OWNER_TURN": news["turn_id"]}
     try:

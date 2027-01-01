@@ -88,32 +88,21 @@ def direction(tmp_path, monkeypatch):
     return run, engine, journal, recheck, source
 
 
-def test_the_models_own_wait_update_is_told_apart_from_news(direction):
+def test_the_models_own_wait_update_does_not_wake_it_again(direction):
     run, engine, journal, recheck, _ = direction
     engine.side_effect = recheck("check-2.md")
     run(0, "--force")
     engine.side_effect = None
     _, state = run(20)
 
-    # Тик ведёт себя как прежде: собственное продление модели её будит.
-    assert state["check"]["woke_owner"] and engine.call_count == 2
-    first, first_outcome, second, second_outcome = journal()
+    # Новый файл решения и новый срок — версия, которую продакт сам подтвердил:
+    # следующий тик идёт без модели (за 21.12–01.01 таких пробуждений 1751).
+    assert not state["check"]["woke_owner"] and engine.call_count == 1
+    assert state["last_events"] == []
+    first, first_outcome = journal()
     assert [first["record"], first_outcome["record"]] == ["wake", "outcome"]
     assert first["forced"] and first["causes"] == []
-    assert first_outcome["wake_id"] == first["wake_id"]
     assert first_outcome["did"] == ["goal_update"] and first_outcome["reply"] == "silent"
-    assert first_outcome["goals_changed"][0]["changed"] == [
-        "waiting.src", "waiting.source_sha256", "waiting.current_source_sha256"]
-
-    assert [cause["text"] for cause in second["causes"]] == state["last_events"]
-    assert all("обновлено явное ожидание цели" in cause["text"] for cause in second["causes"])
-    assert all(cause["arose_during_previous_turn"] and not cause["in_previous_prompt"]
-               for cause in second["causes"])
-    assert second["previous_tick"]["state_after_turn_known"]
-    assert second["fixed_logic"]["would_wake"] is False
-    assert second["goals_changed_in_previous_turn"] == first_outcome["goals_changed"]
-    assert second["goals_changed_since"] == []
-    assert second_outcome["did"] == [] and second_outcome["failed"] is None
 
 
 def test_a_change_after_the_turn_stays_a_reason_to_wake(direction):
@@ -166,7 +155,7 @@ def test_a_broken_journal_changes_nothing_in_the_tick(direction, monkeypatch):
     engine.side_effect = recheck("check-2.md")
     code, _ = run(0, "--force")
     engine.side_effect = None
-    _, state = run(20)
+    _, state = run(20, "--force")
 
     assert code == 0 and engine.call_count == 2
     assert state["check"]["woke_owner"] and state["check"]["outcome"].startswith("запускать нечего")
@@ -183,3 +172,43 @@ def test_goal_changes_name_the_fields_that_moved():
         {"goal": "0002", "changed": ["closed"]},
         {"goal": "0003", "changed": ["opened"]},
     ]
+
+
+# Причины пробуждения, которые этап 9 перестал считать новыми: задача, которую
+# ведёт живой чат координатора, и одно и то же напоминание о той же очереди.
+
+@pytest.mark.parametrize("led", [False, True])
+def test_a_task_led_by_a_live_coordinator_is_that_chats_to_answer(direction, monkeypatch, led):
+    run, engine, journal, _, _ = direction
+    report = tick.build("alpha")
+    report["live_runs"] = [{"id": 100, "run": {"stale_running": False}}]
+    run(0, "--force")
+    goal = goals.active("alpha")[0]
+    goals.wait(goal["id"], "External dependency", "Review the dependency",
+               goal["waiting"]["src"], review_at=(AT - timedelta(days=1)).isoformat())
+    report["live_runs"] = []
+    report["led_by_coordinator"] = [100] if led else []
+    _, state = run(20)
+
+    assert state["check"]["woke_owner"] is not led
+    assert engine.call_count == (1 if led else 2)
+    if not led:
+        assert any("прогон задачи 100 завершился" in event for event in state["last_events"])
+        assert any("наступил срок" in event for event in state["last_events"])
+
+
+def test_the_same_idle_queue_is_said_once_and_a_failed_wake_keeps_it(direction):
+    run, engine, _, _, _ = direction
+    report = tick.build("alpha")
+    report["can_pick_up"] = [{"id": 861, "title": "Startable"}]
+    engine.return_value = subprocess.CompletedProcess([], 1, "", "engine down")
+    _, state = run(0)
+    assert state["check"]["woke_owner"] and state["idle_reminder"] is None
+
+    engine.return_value = SILENT
+    _, state = run(20)
+    assert any("идёт простой" in event for event in state["last_events"])
+    assert state["idle_reminder"]
+
+    _, state = run(40)
+    assert not state["check"]["woke_owner"] and engine.call_count == 2

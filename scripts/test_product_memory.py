@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -130,7 +131,16 @@ def test_no_plan_is_stated_as_no_plan(store: Path):
     assert "Портфельного плана нет" in memory.plan_text(memory.current_plan(store))
 
 
-def test_plan_revisions_are_immutable_and_numbered(store: Path):
+def plan_history(store: Path) -> list[dict]:
+    directory = memory.plan_dir(store)
+    commits = subprocess.run(["git", "-C", str(directory), "rev-list", "HEAD"],
+                             capture_output=True, text=True, check=True).stdout.split()
+    return [json.loads(subprocess.run(
+        ["git", "-C", str(directory), "show", f"{commit}:plan.json"],
+        capture_output=True, text=True, check=True).stdout) for commit in reversed(commits)]
+
+
+def test_the_plan_is_one_file_and_its_history_is_git(store: Path):
     memory.publish_plan({"headline": "первый", "now": ["839"]}, base=store,
                         expect_revision=0)
     memory.publish_plan({"headline": "второй", "now": ["1095"]}, base=store,
@@ -139,8 +149,40 @@ def test_plan_revisions_are_immutable_and_numbered(store: Path):
     assert plan["revision"] == 2
     assert plan["replaces"] == 1
     assert plan["headline"] == "второй"
-    first = json.loads((memory.revisions_dir(store) / "000001.json").read_text())
-    assert first["headline"] == "первый"
+    assert [item["headline"] for item in plan_history(store)] == ["первый", "второй"]
+    assert not memory.plan_revisions(store)
+
+
+def test_the_same_decision_makes_no_revision(store: Path):
+    """Готово, когда: «обычный замер не создаёт редакцию»."""
+    decision = {"headline": "цель", "now": ["1095"], "queue": [1095, 1096], "held": [1100]}
+    memory.publish_plan(decision, base=store)
+    memory.publish_plan(dict(decision), base=store, expect_revision=1)
+    memory.observe("диск mini-tv: свободно 61 ГБ", base=store)
+    assert memory.current_plan(store)["revision"] == 1
+    assert len(plan_history(store)) == 1
+    rows = (memory.plan_dir(store) / "observations.jsonl").read_text().splitlines()
+    assert json.loads(rows[0])["text"] == "диск mini-tv: свободно 61 ГБ"
+
+
+def test_the_first_file_continues_the_numbering_of_the_archive(store: Path):
+    archive = memory.revisions_dir(store)
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "004626.json").write_text(json.dumps(
+        {"revision": 4626, "accepted_at": "2026-12-31T00:00:00+00:00",
+         "read_through": "2026-10-26T00:00:00+00:00", "headline": "старый"}))
+    assert memory.current_plan(store) is None
+    memory.publish_plan({"headline": "старый", "queue": [1], "held": []}, base=store,
+                        expect_revision=4626)
+    plan = memory.current_plan(store)
+    assert (plan["revision"], plan["replaces"]) == (4627, 4626)
+    assert plan["read_through"] == "2026-10-26T00:00:00+00:00"
+
+
+@pytest.mark.parametrize("queue", [[1, 1], ["1"], [0], [True], "1"])
+def test_the_queue_is_a_list_of_task_numbers(store: Path, queue):
+    with pytest.raises(memory.ContentError):
+        memory.publish_plan({"headline": "x", "queue": queue}, base=store)
 
 
 def test_second_owner_merging_from_a_stale_base_is_refused(store: Path):

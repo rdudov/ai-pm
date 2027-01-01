@@ -30,6 +30,9 @@ def observe(report: dict, stored: dict) -> dict:
     # A membership change must not discard a page already waiting for action.
     members.update({key: value["path"] for key, value in previous.items()
                     if value.get("events") or value.get("error")})
+    # A live coordinator chat hears its task's outcomes from the runner; the
+    # cursor moves past them so the product is not a second owner of the event.
+    led = {str(number) for number in report.get("led_by_coordinator", [])}
     tasks = {}
     for key, relative in members.items():
         path = product_memory.tasks_repo() / relative
@@ -38,7 +41,8 @@ def observe(report: dict, stored: dict) -> dict:
         try:
             page = engine_facts(path, cursor, baseline=first and key not in previous)
             receipts = old.get("handled_pending", {})
-            pending = [row for row in page["events"] if event_key(key, row) not in receipts]
+            pending = [] if key in led else [
+                row for row in page["events"] if event_key(key, row) not in receipts]
             tasks[key] = {"path": relative,
                           "cursor": page["cursors"] if not pending else cursor,
                           "proposed": page["cursors"], "events": pending,
