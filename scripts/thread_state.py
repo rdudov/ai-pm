@@ -154,7 +154,7 @@ def run_projection(task: dict) -> dict | None:
     }
 
 
-def led_by_live_coordinator(task_dir: Path) -> bool:
+def led_by_live_coordinator(task_dir: Path, started: str | None = None) -> bool:
     """Whether the session this task was launched from is still open.
 
     The task runner records the tmux pane a launch was typed from and types the
@@ -169,6 +169,14 @@ def led_by_live_coordinator(task_dir: Path) -> bool:
         recorded = datetime.fromisoformat(target["recorded_at"]).timestamp()
     except (KeyError, TypeError, ValueError):
         return False
+    # A launch from no pane (the product's own) keeps the old record, so the
+    # chat leads only while the latest run is the one it launched: that run
+    # starts seconds after the record.
+    try:
+        if started and datetime.fromisoformat(started).timestamp() > recorded + 60:
+            return False
+    except (TypeError, ValueError):
+        pass
     entry = observer.PROC / str(pid)
     return entry.is_dir() and observer.process_started(entry) <= recorded
 
@@ -249,7 +257,8 @@ def build(name: str) -> dict:
         # goals waiting on them are that chat's to answer, not the tick's.
         "led_by_coordinator": sorted(
             task["id"] for task in thread["tasks"]
-            if led_by_live_coordinator(REPO / "tasks" / task["dir"])),
+            if led_by_live_coordinator(REPO / "tasks" / task["dir"],
+                                       task["run"].get("started_at"))),
         # Work with nothing holding it, so a wake-up can answer «что подхватить»
         # from the same observation the board answers it from, rather than by
         # reading the whole list again.

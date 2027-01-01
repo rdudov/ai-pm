@@ -484,3 +484,19 @@ def test_busy_unrelated_run_does_not_resolve_goal_but_registered_repair_does(tmp
     assert watch["objects"] == [] and watch["standing"] == []
     assert goals.load(goal["id"])["state"] == goals.PAUSED
     assert goals.pending(goals.load(goal["id"])) == [101, 102]
+
+
+def test_a_live_pane_leads_only_the_run_it_launched(tmp_path, monkeypatch):
+    import thread_state
+    observer = thread_state.observer
+    proc = tmp_path / "proc"
+    (proc / "4242").mkdir(parents=True)
+    monkeypatch.setattr(observer, "PROC", proc)
+    monkeypatch.setattr(observer, "process_started", lambda entry: 0.0)
+    runner = tmp_path / "task" / ".runner"
+    runner.mkdir(parents=True)
+    (runner / "wake-target.json").write_text(json.dumps(
+        {"pane_pid": "4242", "recorded_at": "2027-01-01T10:00:00+00:00"}))
+    assert thread_state.led_by_live_coordinator(runner.parent, "2027-01-01T10:00:05+00:00")
+    # The product relaunched the task later from no pane: its end is the product's to hear.
+    assert not thread_state.led_by_live_coordinator(runner.parent, "2027-01-01T12:00:00+00:00")

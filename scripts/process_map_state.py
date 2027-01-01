@@ -438,6 +438,9 @@ def run_state(task_dir: Path) -> dict:
         "sandbox": runner.get("sandbox_mode") or (runner.get("access_grant") or {}).get("sandbox_mode"),
         "stop_reason": runner.get("watcher_stop_reason") or None,
         "exit_code": runner.get("exit_code"),
+        # When the latest run started; a launch pane recorded before it by more
+        # than a moment belongs to an earlier run (`thread_state`).
+        "started_at": runner.get("started_at"),
         "pid": pid if isinstance(pid, int) else None,
         "alive": alive,
         "alive_src": alive_src,
