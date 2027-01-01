@@ -336,8 +336,7 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("--model") + 1], "gpt-6.3-astra")
             self.assertEqual(argv[argv.index("-c") + 1], "model_reasoning_effort=high")
         self.assertNotIn("--ephemeral", commands[0])
-        # Kept until the background-letter comparison of stage 6 (product v2).
-        self.assertNotIn("--ephemeral", commands[1])
+        self.assertIn("--ephemeral", commands[1])
         self.assertNotIn("--ephemeral", commands[2])
         fetch.assert_not_called()
 
