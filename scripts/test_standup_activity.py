@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from unittest import mock
 
 import pytest
@@ -1145,3 +1146,114 @@ def test_origin_is_read_from_the_task_header_only(tmp_path):
     task_md.write_text('---\nid: 7\n---\n# T\norigin: "owner_request"\n')
     assert activity.recorded_origin(task_md) is None
     assert activity.recorded_origin(tmp_path / 'absent.md') is None
+
+
+def test_snapshot_source_limit_is_inclusive(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    proof = tmp_path / "report.md"
+    limit = activity.MAX_SOURCE_BYTES
+    proof.write_bytes(b"a" * limit)
+    ref = activity.source(proof, snapshot=snapshot)
+    assert "parts" not in ref
+    assert len(activity.read_inventory_source(proof, ref["bytes"], ref["sha256"], snapshot=snapshot)) == limit
+    with proof.open("ab") as stream:
+        stream.write(b"b")
+    with pytest.raises(startup_context.InputLimitError, match="2000000"):
+        activity.read_source(proof)
+    ref = activity.source(proof, snapshot=snapshot)
+    assert ref["bytes"] == limit + 1 and len(ref["parts"]) > 2
+    assert all(0 < part["bytes"] <= limit for part in ref["parts"])
+
+
+def test_large_goal_proof_reads_one_snapshot_and_checks_complete_citations(runtime, monkeypatch, capsys):
+    directory = task(runtime, 1)
+    proof = directory / "coordination.md"
+    prefix = b"a" * (activity.SOURCE_PART_BYTES - 1)
+    raw = prefix + "абв ".encode() + b"m" * activity.MAX_SOURCE_BYTES + b" tail"
+    proof.write_bytes(raw)
+    goal_root = product_goal.root()
+    goal_root.mkdir()
+    goal = {"id": "01", "thread": "alpha", "main_task": 1, "waiting": {"src": str(proof)}}
+    (goal_root / "01.json").write_text(json.dumps(goal))
+    entry = {"at": NOW.isoformat(), "goal": "01", "task": 1, "src": str(proof)}
+    (goal_root / product_goal.JOURNAL).write_text((json.dumps(entry) + "\n") * 2)
+    snapshot = runtime[0] / "snapshot"
+    snapshot.mkdir()
+    with mock.patch.object(activity, "freeze_large_source", wraps=activity.freeze_large_source) as freeze:
+        inventory = activity.collect(NOW, "UTC", snapshot=snapshot)
+        freeze.assert_called_once()
+    unit, = [unit for unit in activity.assessment_units(inventory).values() if "primary_source" in unit]
+    assert unit["primary_source"] == str(proof) and unit["task_id"] == "1"
+    key, = [key for key, ref in activity.source_references(inventory).items() if ref["source"] == str(proof)]
+    ref = activity.source_references(inventory)[key]
+    assert ref["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert ref["parts"][0]["bytes"] == len(prefix)
+    packet = runtime[0] / "packet.json"
+    packet.write_text(json.dumps({"daily_activity": inventory}))
+    args = ["standup_activity", "--snapshot", str(snapshot), "--packet", str(packet), "--source-id", key]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit):
+        activity.main()
+    capsys.readouterr()
+
+    # Appending to the original after collection must not alter any composer read.
+    with proof.open("ab") as stream:
+        stream.write(b"uncollected")
+    rebuilt = bytearray()
+    for number in range(1, len(ref["parts"]) + 1):
+        monkeypatch.setattr(sys, "argv", [*args, "--part", str(number)])
+        activity.main()
+        answer = json.loads(capsys.readouterr().out)
+        assert answer["source"] == str(proof) and answer["part"] == number
+        rebuilt.extend(answer["text"].encode())
+    assert rebuilt == raw
+
+    citations = [{"source": original["source"],
+                  "quote": ("aабв " if original["source"] == str(proof) else
+                            activity.read_source(Path(original["source"])).decode().strip())}
+                 for original in unit["sources"]]
+    part = next(activity.source_parts(ref))
+    marker = activity.part_read_marker(snapshot, part)
+    marker.unlink()
+    with pytest.raises(ValueError, match="Дочитай части"):
+        activity.validate_citations(citations, unit, snapshot=snapshot, interval_paths=set())
+    marker.touch()
+    activity.validate_citations(citations, unit, snapshot=snapshot, interval_paths=set())
+    with pytest.raises(startup_context.InputLimitError, match="Не совпадают полные байты"):
+        activity.verify_large_citations({**ref, "sha256": "0" * 64}, {"aабв "}, snapshot, require_reads=True)
+    false = [*citations, {"source": str(proof), "quote": "uncollected"}]
+    with pytest.raises(ValueError, match="Цитата отсутствует"):
+        activity.validate_citations(false, unit, snapshot=snapshot, interval_paths=set())
+    address = activity.snapshot_address(snapshot, Path(part["source"]), part["bytes"], part["sha256"])
+    address.write_bytes(b"b" + prefix[1:])
+    with pytest.raises(activity.SourceUnavailable, match="Не совпадают байты"):
+        activity.validate_citations(citations, unit, snapshot=snapshot, interval_paths=set())
+    address.unlink()
+    with pytest.raises(activity.SourceUnavailable, match="Не прочитан снимок"):
+        activity.validate_citations(citations, unit, snapshot=snapshot, interval_paths=set())
+
+
+def test_large_gmail_id_must_be_whole_across_part_boundaries(runtime, monkeypatch, capsys):
+    root, _ = runtime
+    snapshot = root / "snapshot"
+    snapshot.mkdir()
+    directory = task(runtime, 1)
+    path = directory / "report.md"
+    boundary = activity.SOURCE_PART_BYTES
+    path.write_bytes(b"x" * (boundary - 4) + b" receipt-ok " + b"y" * activity.MAX_SOURCE_BYTES)
+    ref = activity.source(path, snapshot=snapshot)
+    assert activity.cites_gmail_id_in_parts(ref, snapshot, "receipt-ok")
+    assert not activity.cites_gmail_id_in_parts(ref, snapshot, "receipt")
+    assert not activity.cites_gmail_id_in_parts(ref, snapshot, "ok")
+
+    packet = root / "packet.json"
+    catalogue = startup_context.compact_records([{**ref, "id": "0"}])
+    packet.write_text(json.dumps({"daily_activity": {"source_catalog": catalogue}}))
+    argv = ["standup_activity", "--snapshot", str(snapshot), "--packet", str(packet),
+            "--gmail-receipt", str(directory), str(path), str(ref["bytes"]), ref["sha256"], "receipt-ok"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with mock.patch.object(activity, "gmail_receipt", return_value={"receipt": "checked"}) as receipt:
+        activity.main()
+        receipt.assert_called_once_with("receipt-ok")
+    assert json.loads(capsys.readouterr().out) == {"receipt": "checked"}

@@ -7,6 +7,7 @@ assessment is bound to source bytes and to the visible results before delivery.
 from __future__ import annotations
 
 import argparse
+import codecs
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import fcntl
@@ -31,6 +32,7 @@ REPORTS = ("task.md", "findings.md", "verification.md", "sources.md", "trace.md"
 FACT_PATHS = (".runner/runner.json", ".runner/terminal-runs.jsonl", "reviews/rounds.jsonl",
               "reviews/admissions.jsonl", "reviews/infrastructure-obligations.jsonl", "phases.json")
 MAX_SOURCE_BYTES = 2_000_000
+SOURCE_PART_BYTES = 240_000
 MAX_FACT_PAGES = 32
 # Keep small days inline. Larger lists use whole JSON records in the source
 # snapshot; a record larger than the page target still keeps the hard cap.
@@ -60,9 +62,9 @@ def read_source(path: Path, *, prefix_bytes: int | None = None) -> bytes:
             raise ValueError("неверная длина диапазона источника")
         with Path(filename).open("rb") as handle:
             handle.seek(offset)
-            raw = handle.read(MAX_SOURCE_BYTES + 1 if length is None else length)
-        if len(raw) > MAX_SOURCE_BYTES:
-            raise ValueError("источник превышает предел чтения 2000000 байт")
+            raw = handle.read(MAX_SOURCE_BYTES if length is None else length)
+            if length is None and len(raw) == MAX_SOURCE_BYTES and handle.read(1):
+                raise ValueError("источник превышает предел чтения 2000000 байт")
         if length is not None and len(raw) != length:
             raise ValueError("неполная запись источника")
         return raw
@@ -76,7 +78,54 @@ def snapshot_address(snapshot: Path, path: Path, size: int, sha256: str) -> Path
 
 
 def source(path: Path, *, quote: str | None = None, snapshot: Path | None = None) -> dict:
+    if snapshot is not None and "#bytes=" not in str(path):
+        try:
+            if path.stat().st_size > MAX_SOURCE_BYTES:
+                return freeze_large_source(path, snapshot, quote=quote)
+        except (OSError, UnicodeError) as error:
+            raise startup_context.InputLimitError(f"не прочитан источник суток {path}: {error}") from error
     return inventory_source(path, read_source(path), quote=quote, snapshot=snapshot)
+
+
+def file_version(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def freeze_large_source(path: Path, snapshot: Path, *, quote: str | None) -> dict:
+    """Freeze a single file version in UTF-8 ranges with a whole-file identity."""
+    digest = hashlib.sha256()
+    parts, offset, chars = [], 0, 0
+    with path.open("rb") as handle:
+        info = os.fstat(handle.fileno())
+        size = info.st_size
+        if not stat.S_ISREG(info.st_mode):
+            raise startup_context.InputLimitError(f"Требуется обычный источник суток: {path}")
+        if size <= MAX_SOURCE_BYTES:
+            return inventory_source(path, read_source(path), quote=quote, snapshot=snapshot)
+        while offset < size:
+            requested = min(SOURCE_PART_BYTES, MAX_SOURCE_BYTES, size - offset)
+            raw = handle.read(requested)
+            if len(raw) != requested:
+                raise startup_context.InputLimitError(f"Неполная запись источника суток: {path}")
+            # A range must decode independently. Leave at most three bytes of a
+            # split code point for the next range.
+            text, length = codecs.utf_8_decode(raw, "strict", offset + requested == size)
+            if length == 0:
+                raise startup_context.InputLimitError(f"Не помещается символ источника суток: {path}")
+            if length < requested:
+                raw = raw[:length]
+                handle.seek(length - requested, os.SEEK_CUR)
+            ref = inventory_source(Path(f"{path}#bytes={offset},{length}"), raw, snapshot=snapshot)
+            parts.append({key: ref[key] for key in ("bytes", "sha256")})
+            digest.update(raw)
+            offset += length
+            chars += len(text)
+        if file_version(os.fstat(handle.fileno())) != file_version(info):
+            raise startup_context.InputLimitError(f"Источник изменился во время сбора: {path}")
+    ref = {"source": str(path), "sha256": digest.hexdigest(), "bytes": size, "chars": chars, "parts": parts}
+    if quote is not None:
+        verify_large_citations(ref, {quote}, snapshot, require_reads=False)
+    return ref
 
 
 def inventory_source(path: Path, raw: bytes, *, snapshot: Path | None, quote: str | None = None) -> dict:
@@ -113,7 +162,9 @@ def read_inventory_source(path: Path, size: int, sha256: str, *, snapshot: Path 
                 info = os.fstat(handle.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
                     raise ValueError("снимок требует полный собственный обычный файл")
-                raw = handle.read(size + 1)
+                raw = handle.read(size)
+                if handle.read(1):
+                    raise ValueError("снимок вышел за указанный размер")
         except (OSError, ValueError) as error:
             raise startup_context.InputLimitError(f"Не прочитан снимок источника суток {path}: {error}") from error
     elif "#bytes=" in str(path):
@@ -138,6 +189,50 @@ def read_inventory_source(path: Path, size: int, sha256: str, *, snapshot: Path 
     return source_text(path, raw)
 
 
+def source_parts(ref: dict):
+    offset = 0
+    for part in ref["parts"]:
+        length = part["bytes"]
+        yield {**part, "source": f"{ref['source']}#bytes={offset},{length}"}
+        offset += length
+
+
+def part_read_marker(snapshot: Path, part: dict) -> Path:
+    return snapshot_address(snapshot, Path(part["source"]), part["bytes"], part["sha256"]).with_suffix(".read")
+
+
+def large_source_chunks(ref: dict, snapshot: Path | None, *, require_reads: bool = False):
+    if snapshot is None:
+        raise startup_context.InputLimitError(f"Для большого источника нужен снимок: {ref['source']}")
+    digest = hashlib.sha256()
+    size = chars = 0
+    unread = []
+    for index, part in enumerate(source_parts(ref), start=1):
+        text = read_inventory_source(Path(part["source"]), part["bytes"], part["sha256"], snapshot=snapshot)
+        raw = text.encode("utf-8")
+        digest.update(raw)
+        size += len(raw)
+        chars += len(text)
+        if require_reads and not part_read_marker(snapshot, part).is_file():
+            unread.append(index)
+        yield text
+    if (size, chars, digest.hexdigest()) != (ref["bytes"], ref["chars"], ref["sha256"]):
+        raise startup_context.InputLimitError(f"Не совпадают полные байты описи суток: {ref['source']}")
+    if unread:
+        raise ValueError(f"Дочитай части {unread} источника {ref['source']} через --source-id и --part")
+
+
+def verify_large_citations(ref: dict, quotes: set[str], snapshot: Path | None, *, require_reads: bool) -> None:
+    overlap = max(map(len, quotes)) - 1
+    tail = ""
+    for text in large_source_chunks(ref, snapshot, require_reads=require_reads):
+        window = tail + text
+        quotes = {quote for quote in quotes if quote not in window}
+        tail = window[-overlap:] if overlap and quotes else ""
+    if quotes:
+        raise ValueError(f"Цитата отсутствует в байтах описи суток: {ref['source']}")
+
+
 def additional_source(path: Path, roots: list[Path]) -> Path:
     resolved = path.resolve(strict=True)
     allowed = next((base for base in roots if resolved.is_relative_to(base)), None)
@@ -152,6 +247,18 @@ def additional_source(path: Path, roots: list[Path]) -> Path:
 def cites_gmail_id(text: str, message_id: str) -> bool:
     # Match the formal identifier whole, rather than a prefix of another id.
     return bool(re.search(rf"(?<![A-Za-z0-9_-]){re.escape(message_id)}(?![A-Za-z0-9_-])", text))
+
+
+def cites_gmail_id_in_parts(ref: dict, snapshot: Path | None, message_id: str) -> bool:
+    # Preserve the formal token's neighbours across ranges. An underscore at
+    # an artificial edge prevents it being mistaken for a token boundary.
+    tail = ""
+    found = False
+    for text in large_source_chunks(ref, snapshot):
+        window = tail + text
+        found = found or cites_gmail_id(window + "_", message_id)
+        tail = "_" + window[-(len(message_id) + 1):]
+    return found or cites_gmail_id(tail, message_id)
 
 
 def gmail_receipt(message_id: str) -> dict:
@@ -264,6 +371,7 @@ def goal_observations(start: datetime, tasks: dict, directions: dict, *, snapsho
             records.append(({**record, "main_task": record.get("task", goal.get("main_task")),
                              "id": goal["id"]}, ref))
     observations: dict[str, dict] = {}
+    proofs: dict[Path, tuple[tuple, dict]] = {}
     for record, ref in records:
         fresh = "#bytes=" in ref["source"] or Path(ref["source"]).stat().st_mtime > start.timestamp()
         links = [(record.get("main_task"), record)]
@@ -289,7 +397,7 @@ def goal_observations(start: datetime, tasks: dict, directions: dict, *, snapsho
                                    if name != "correctives" and isinstance(item, (dict, list)))
                 elif isinstance(value, list):
                     pending.extend(value)
-            paths = []
+            paths = {}
             for address in sorted(addresses):
                 target = Path(address.partition("#")[0])
                 if not target.is_absolute():
@@ -315,13 +423,19 @@ def goal_observations(start: datetime, tasks: dict, directions: dict, *, snapsho
                              if target.is_relative_to(product_goal.root().resolve()) else target.parts)
                     if any(part in {".runner", "test-runtime", "source", ".git"} for part in parts):
                         raise ValueError(f"Основание цели указывает на недопустимый источник: {target}")
-                    paths.append(target)
-            if not fresh and not any(path.stat().st_mtime > start.timestamp() for path in paths):
+                    paths[target] = target.stat()
+            if not fresh and not any(info.st_mtime > start.timestamp() for info in paths.values()):
                 continue
             if key not in tasks:
                 raise ValueError(f"Цель ссылается на отсутствующую задачу {key}")
             units = observations.setdefault(key, {})
-            for proof in [source(path, snapshot=snapshot) for path in paths] or [ref]:
+            for path, info in paths.items():
+                version = file_version(info)
+                if path not in proofs:
+                    proofs[path] = (version, source(path, snapshot=snapshot))
+                elif proofs[path][0] != version:
+                    raise startup_context.InputLimitError(f"Источник изменился во время сбора: {path}")
+            for proof in [proofs[path][1] for path in paths] or [ref]:
                 # Journal transitions without a separate file share one goal's
                 # chronological reading. Every exact record remains mandatory.
                 identity = proof["source"] if paths or "#bytes=" not in ref["source"] else "goal:" + str(record["id"])
@@ -789,6 +903,9 @@ def validate_citations(citations: list[dict], unit: dict, *, snapshot: Path | No
         if path in originals:
             ref = originals[path]
             try:
+                if "parts" in ref and path not in interval_paths:
+                    verify_large_citations(ref, {item["quote"] for item in items}, snapshot, require_reads=True)
+                    continue
                 body = read_inventory_source(Path(path), ref["bytes"], ref["sha256"], snapshot=snapshot)
             except startup_context.InputLimitError as error:
                 raise SourceUnavailable(str(error)) from error
@@ -1006,34 +1123,65 @@ def validate(data: dict, inventory: dict, *, snapshot: Path | None = None) -> No
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Открыть точные байты источников из описи оперативки")
-    mode = parser.add_mutually_exclusive_group(required=True)
+    mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--source", action="append", nargs=3,
                         metavar=("PATH", "BYTES", "SHA256"))
     mode.add_argument("--gmail-receipt", nargs=5,
                       metavar=("TASK", "PROOF", "BYTES", "SHA256", "MESSAGE_ID"))
-    mode.add_argument("--packet", type=Path, help="Пакет текущей попытки оперативки")
+    parser.add_argument("--packet", type=Path, help="Пакет текущей попытки оперативки")
     parser.add_argument("--source-id", action="append", default=[],
                         help="Адрес из каталога пакета; можно указать несколько")
+    parser.add_argument("--part", type=int, help="Номер части большого источника с единицы")
     parser.add_argument("--snapshot", type=Path)
     args = parser.parse_args()
-    if args.source_id and args.packet is None:
-        parser.error("--source-id требует --packet")
+    if args.packet is None and not (args.source or args.gmail_receipt):
+        parser.error("укажи --packet, --source или --gmail-receipt")
+    if args.packet is not None and args.source:
+        parser.error("--packet совместим с --source-id или --gmail-receipt")
+    if args.source_id and (args.packet is None or args.gmail_receipt):
+        parser.error("--source-id требует --packet без --gmail-receipt")
+    if args.part is not None and (len(args.source_id) != 1 or args.snapshot is None):
+        parser.error("--part требует один --source-id и --snapshot")
+    references = {}
     if args.packet is not None:
         packet = json.loads(args.packet.read_text(encoding="utf-8"))
         inventory = read_activity(packet["daily_activity"], args.snapshot)
-        if not args.source_id:
+        if not (args.source_id or args.gmail_receipt):
             print(startup_context.render(inventory))
             return
         references = source_references(inventory)
-        args.source = [(ref["source"], ref["bytes"], ref["sha256"])
-                       for ref in (references[key] for key in args.source_id)]
+    if args.source_id:
+        refs = [references[key] for key in args.source_id]
+        if args.part is not None:
+            ref, = refs
+            if not 1 <= args.part <= len(ref.get("parts", [])):
+                parser.error("--part вне списка частей источника")
+            part = next(part for index, part in enumerate(source_parts(ref), start=1) if index == args.part)
+            text = read_inventory_source(Path(part["source"]), part["bytes"], part["sha256"],
+                                         snapshot=args.snapshot)
+            print(json.dumps({"source": ref["source"], "part": args.part, "text": text},
+                             ensure_ascii=False), flush=True)
+            part_read_marker(args.snapshot, part).touch()
+            return
+        if any("parts" in ref for ref in refs):
+            parser.error("большой источник читается отдельно по частям через --source-id и --part")
+        args.source = [(ref["source"], ref["bytes"], ref["sha256"]) for ref in refs]
     if args.gmail_receipt:
         task, proof, size, sha256, message_id = args.gmail_receipt
         root = Path(task).resolve(strict=True)
         if root.parent != (product_memory.tasks_repo() / "tasks").resolve():
             raise ValueError("Квитанция Gmail требует каталог задачи")
         path = additional_source(Path(proof), [root])
-        if not cites_gmail_id(read_inventory_source(path, int(size), sha256, snapshot=args.snapshot), message_id):
+        size = int(size)
+        if size > MAX_SOURCE_BYTES:
+            ref = next((ref for ref in references.values()
+                        if (ref["source"], ref["bytes"], ref["sha256"]) == (str(path), size, sha256)), None)
+            if ref is None or "parts" not in ref:
+                raise ValueError("Большой отчёт Gmail требует точный источник из --packet")
+            cited = cites_gmail_id_in_parts(ref, args.snapshot, message_id)
+        else:
+            cited = cites_gmail_id(read_inventory_source(path, size, sha256, snapshot=args.snapshot), message_id)
+        if not cited:
             raise ValueError("Цитируемый отчёт задачи не содержит идентификатор письма")
         print(json.dumps(gmail_receipt(message_id), ensure_ascii=False))
         return
