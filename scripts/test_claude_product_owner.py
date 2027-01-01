@@ -337,7 +337,7 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("-c") + 1], "model_reasoning_effort=high")
         self.assertNotIn("--ephemeral", commands[0])
         self.assertIn("--ephemeral", commands[1])
-        self.assertNotIn("--ephemeral", commands[2])
+        self.assertIn("--ephemeral", commands[2])
         fetch.assert_not_called()
 
     def test_mail_entry_ignores_legacy_claude_flag_without_claude_query(self):
@@ -345,7 +345,7 @@ class ProductOwnerModelRouterTests(unittest.TestCase):
             router.main(["--entry", "mail", "--force-claude", "--show-command"])
         argv = json.loads(out.getvalue())
         self.assertEqual(argv[argv.index("--model") + 1], CODEX_MODEL)
-        self.assertNotIn("--ephemeral", argv)
+        self.assertIn("--ephemeral", argv)
         fetch.assert_not_called()
 
     def test_observed_shared_exhaustion_selects_codex(self):
