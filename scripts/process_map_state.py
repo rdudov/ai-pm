@@ -2901,6 +2901,34 @@ def ancestor_cmdlines(entry: Path, limit: int = 32) -> list[list[str]]:
     return ancestors
 
 
+# The coordinator skill opens a coordinator as an owner CLI whose prompt names
+# its program's journal, `tasks/<номер>-<тема>/coordination.md`.
+COORDINATION_JOURNAL = re.compile(r"tasks/(\d+-[^/\s*?]+)/coordination\.md")
+
+
+def coordinated_tasks() -> set[str]:
+    """Task directories a live coordinator console leads right now.
+
+    A console opened by the `coordinator` skill answers its program's events
+    itself and rewrites `coordination.md` on every turn; while its CLI process
+    lives, neither that task nor its journal is news for the background owner.
+    Only an owner CLI's own argv counts, never a helper shell that happens to
+    mention another program's path.
+    """
+    led = set()
+    for entry in PROC.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+        except OSError:
+            continue
+        if owner_cli(cmdline):
+            for part in cmdline[1:]:
+                led.update(COORDINATION_JOURNAL.findall(part))
+    return led
+
+
 def process_started(entry: Path) -> float:
     """Kernel process start tick converted with the observed boot time.
 

@@ -63,6 +63,7 @@ import argparse
 import hashlib
 from datetime import datetime, timezone
 import fcntl
+import functools
 import json
 import os
 from pathlib import Path
@@ -404,11 +405,35 @@ def set_fields(goal_id: str, gap: str | None = None,
         return _save(goal, "set", {"gap": goal["gap"], "next": goal["next_transition"]})
 
 
+@functools.lru_cache(maxsize=1)
+def _coordinated() -> tuple[Path, set[str]]:
+    # Imported here: the observer imports this module for the goal panel.
+    import process_map_state  # noqa: PLC0415
+    try:
+        led = process_map_state.coordinated_tasks()
+    except OSError:
+        # Unobserved leads nothing: the bytes stay the news, as before.
+        led = set()
+    return product_memory.tasks_repo() / "tasks", led
+
+
+def _led_by_coordinator(path: Path) -> bool:
+    tasks, led = _coordinated()
+    try:
+        return path.relative_to(tasks).parts[0] in led
+    except (ValueError, IndexError):
+        return False
+
+
 def wait_source_sha256(src: str, watch_paths: list[str] | None = None) -> str | None:
     """Observe named files, resolving document anchors without traversing history.
 
     A missing return file is an observed pending return; missing evidence or
-    unreadable files cannot confirm the owner's wait as unchanged.
+    unreadable files cannot confirm the owner's wait as unchanged. A file of a
+    task that a live coordinator console leads is observed as that fact, not as
+    its bytes: the console rewrites its journal every turn and answers the task
+    itself. When the console closes, the real bytes differ from the recorded
+    fact, and that is the one wake-up the product owes it.
     """
     observations = []
     try:
@@ -419,7 +444,9 @@ def wait_source_sha256(src: str, watch_paths: list[str] | None = None) -> str | 
                         if path.parts and path.parts[0] == "content"
                         else product_memory.HOME / path)
             digest = None
-            if path.is_file():
+            if _led_by_coordinator(path):
+                digest = "ведёт координатор"
+            elif path.is_file():
                 hasher = hashlib.sha256()
                 with path.open("rb") as stream:
                     for chunk in iter(lambda: stream.read(65_536), b""):

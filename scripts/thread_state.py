@@ -216,6 +216,7 @@ def build(name: str) -> dict:
     # difference measured over seconds would make every owner look idle.
     observer.write_owner_observations(snapshot["owners_awake"])
 
+    coordinated = observer.coordinated_tasks()
     live, attention = [], []
     for task in thread["tasks"]:
         state = run_projection(task)
@@ -257,7 +258,8 @@ def build(name: str) -> dict:
         # goals waiting on them are that chat's to answer, not the tick's.
         "led_by_coordinator": sorted(
             task["id"] for task in thread["tasks"]
-            if led_by_live_coordinator(REPO / "tasks" / task["dir"],
+            if task["dir"] in coordinated
+            or led_by_live_coordinator(REPO / "tasks" / task["dir"],
                                        task["run"].get("started_at"))),
         # Work with nothing holding it, so a wake-up can answer «что подхватить»
         # from the same observation the board answers it from, rather than by

@@ -500,3 +500,52 @@ def test_a_live_pane_leads_only_the_run_it_launched(tmp_path, monkeypatch):
     assert thread_state.led_by_live_coordinator(runner.parent, "2027-01-01T10:00:05+00:00")
     # The product relaunched the task later from no pane: its end is the product's to hear.
     assert not thread_state.led_by_live_coordinator(runner.parent, "2027-01-01T12:00:00+00:00")
+
+
+def fake_process(proc, pid, *argv):
+    (proc / str(pid)).mkdir(parents=True)
+    (proc / str(pid) / "cmdline").write_bytes("\0".join(argv).encode() + b"\0")
+
+
+def test_a_coordinator_console_leads_the_program_its_prompt_names(tmp_path, monkeypatch):
+    import thread_state
+    observer = thread_state.observer
+    proc = tmp_path / "proc"
+    fake_process(proc, 11, "/usr/bin/codex", "--sandbox", "x",
+                 "Coordinate the program: read the coordinator skill and "
+                 "/srv/tasks/100-alpha/coordination.md, then continue.")
+    # A helper shell of some console names another program; it leads nothing.
+    fake_process(proc, 12, "/bin/bash", "-c", "tail tasks/200-beta/coordination.md")
+    monkeypatch.setattr(observer, "PROC", proc)
+    assert observer.coordinated_tasks() == {"100-alpha"}
+
+
+def test_a_coordinated_journal_does_not_wake_until_its_console_closes(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRODUCT_OWNER_GOALS", str(tmp_path / "goals"))
+    monkeypatch.setenv("PRODUCT_OWNER_TASKS_REPO", str(tmp_path / "repo"))
+    journal = tmp_path / "repo" / "tasks" / "100-alpha" / "coordination.md"
+    journal.parent.mkdir(parents=True)
+    journal.write_text("turn 1")
+    other = tmp_path / "return.md"
+    import process_map_state
+    led = {"100-alpha"}
+    monkeypatch.setattr(process_map_state, "coordinated_tasks", lambda: set(led))
+    goals._coordinated.cache_clear()
+    goal = goals.open_goal("alpha", "A promised result", ["Real acceptance"], 100)
+    goals.wait(goal["id"], "The coordinator is on it", "Read its result",
+               str(journal), watch_paths=[str(other)])
+    decision = lambda: goals.waiting_decision(goals.load(goal["id"]))  # noqa: E731
+    journal.write_text("turn 2")
+    goals._coordinated.cache_clear()
+    assert goals.waiting_source_unchanged(decision())
+    # A file the console does not lead is still news.
+    other.write_text("returned")
+    goals._coordinated.cache_clear()
+    assert not goals.waiting_source_unchanged(decision())
+    goals.wait(goal["id"], "The coordinator is on it", "Read its result",
+               str(journal), watch_paths=[str(other)])
+    # The console closed: its journal is the product's to read again.
+    led.clear()
+    goals._coordinated.cache_clear()
+    assert not goals.waiting_source_unchanged(decision())
+    goals._coordinated.cache_clear()
