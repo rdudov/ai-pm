@@ -190,11 +190,53 @@ def read_inventory_source(path: Path, size: int, sha256: str, *, snapshot: Path 
 
 
 def source_parts(ref: dict):
+    filename = ref["source"].partition("#bytes=")[0]
     offset = 0
     for part in ref["parts"]:
         length = part["bytes"]
-        yield {**part, "source": f"{ref['source']}#bytes={offset},{length}"}
+        yield {**part, "source": f"{filename}#bytes={offset},{length}"}
         offset += length
+
+
+def receipt_versions(path: Path, checksums: set[str], *, snapshot: Path | None) -> tuple[dict, dict]:
+    """Resolve legacy checksums against exact prefixes of the current inventory."""
+    current = source(path, snapshot=snapshot)
+    versions = {current["sha256"]: current}
+    pending = checksums - versions.keys()
+    if not pending:
+        return current, versions
+
+    # Legacy receipts have no length. Advance one hash state through the
+    # inventoried bytes, checking all outstanding receipts at each byte boundary.
+    digest = hashlib.sha256()
+    offset = chars = 0
+    parts = []
+    split = "parts" in current
+    for part in source_parts(current) if split else [current]:
+        text = read_inventory_source(Path(part["source"]), part["bytes"], part["sha256"], snapshot=snapshot)
+        raw = text.encode("utf-8")
+        for end in range(1, len(raw) + 1):
+            digest.update(raw[end - 1:end])
+            checksum = digest.hexdigest()
+            if checksum not in pending:
+                continue
+            length = offset + end
+            address = Path(f"{path}#bytes=0,{length}")
+            if split:
+                last = inventory_source(Path(f"{path}#bytes={offset},{end}"), raw[:end], snapshot=snapshot)
+                version = {"source": str(address), "bytes": length, "sha256": checksum,
+                           "chars": chars + last["chars"],
+                           "parts": [*parts, {"bytes": end, "sha256": last["sha256"]}]}
+            else:
+                version = inventory_source(address, raw[:end], snapshot=snapshot)
+            versions[checksum] = version
+            pending.remove(checksum)
+            if not pending:
+                return current, versions
+        parts.append({"bytes": part["bytes"], "sha256": part["sha256"]})
+        offset += len(raw)
+        chars += len(text)
+    raise ValueError(f"Источник квитанции изменился: {path}")
 
 
 def part_read_marker(snapshot: Path, part: dict) -> Path:
@@ -313,7 +355,7 @@ def validate_gmail_delivery(result: dict, evidence: list[dict], root: Path) -> N
                   if Path(item["source"]).is_relative_to(root) and cites_gmail_id(item["quote"], message_id)), None)
     if proof is None:
         raise ValueError("Квитанция Gmail требует цитату подтверждения этой доставки из задачи")
-    additional_source(proof, [root])
+    additional_source(Path(str(proof).partition("#bytes=")[0]), [root])
     actual = gmail_receipt(message_id)
     if reported != actual["receipt"] or instant(result["at"]) != instant(actual["at"]):
         raise ValueError("Дата или байты квитанции Gmail не совпадают с доставкой")
@@ -558,6 +600,8 @@ def receipt_observations(observations: dict, receipts: dict) -> None:
             receipt = {field: check[field] for field in ("at", "checkpoint", "direction")}
             if receipt not in unit.setdefault("checks", []):
                 unit["checks"].append(receipt)
+            if check["current"] != check["proof"]:
+                proof_observation(units, key, check["current"])
 
 
 def evidence_decisions(directory: Path, task_id: str, start: datetime, end: datetime,
@@ -819,7 +863,7 @@ def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | N
 
     # A product check/install/delivery can leave the task's root untouched.
     # Its existing checkpoint carries both task identity and primary proof.
-    receipts: dict[str, list[dict]] = {}
+    receipt_checks: dict[Path, list[dict]] = {}
     for name in config:
         path = thread_tick.STATE_DIR / f"{name}.json"
         if not path.exists():
@@ -833,12 +877,17 @@ def _collect(moment: datetime, zone: str, positions: dict, *, snapshot: Path | N
                 if stamp and start < instant(stamp) <= end:
                     if key not in tasks:
                         raise ValueError(f"Квитанция ссылается на отсутствующую задачу {key}")
-                    proof = source(Path(outcome["source"]), snapshot=snapshot)
-                    if proof["sha256"] != outcome["sha256"]:
-                        raise ValueError(f"Источник квитанции изменился: {proof['source']}")
-                    receipts.setdefault(key, []).append({"at": stamp, "checkpoint": str(path),
-                                                         "direction": name, "proof": proof})
+                    address = Path(outcome["source"])
+                    receipt_checks.setdefault(address, []).append(
+                        {"task": key, "at": stamp, "checkpoint": str(path),
+                         "direction": name, "sha256": outcome["sha256"]})
 
+    receipts: dict[str, list[dict]] = {}
+    for address, checks in receipt_checks.items():
+        current, versions = receipt_versions(address, {check["sha256"] for check in checks}, snapshot=snapshot)
+        for check in checks:
+            receipts.setdefault(check["task"], []).append(
+                {**check, "proof": versions[check["sha256"]], "current": current})
     observations = goal_observations(start, tasks, config, snapshot=snapshot)
     receipt_observations(observations, receipts)
     # A task the previous edition could not reconcile (insufficient) comes back
@@ -1171,16 +1220,19 @@ def main() -> None:
         root = Path(task).resolve(strict=True)
         if root.parent != (product_memory.tasks_repo() / "tasks").resolve():
             raise ValueError("Квитанция Gmail требует каталог задачи")
-        path = additional_source(Path(proof), [root])
+        filename, marker, span = proof.partition("#bytes=")
+        path = additional_source(Path(filename), [root])
+        address = f"{path}{marker}{span}"
         size = int(size)
-        if size > MAX_SOURCE_BYTES:
-            ref = next((ref for ref in references.values()
-                        if (ref["source"], ref["bytes"], ref["sha256"]) == (str(path), size, sha256)), None)
-            if ref is None or "parts" not in ref:
-                raise ValueError("Большой отчёт Gmail требует точный источник из --packet")
+        ref = next((ref for ref in references.values()
+                    if (ref["source"], ref["bytes"], ref["sha256"]) == (address, size, sha256)), None)
+        if (marker and ref is None) or (size > MAX_SOURCE_BYTES and "parts" not in (ref or {})):
+            raise ValueError("Диапазон или большой отчёт Gmail требует точный источник из --packet")
+        if ref and "parts" in ref:
             cited = cites_gmail_id_in_parts(ref, args.snapshot, message_id)
         else:
-            cited = cites_gmail_id(read_inventory_source(path, size, sha256, snapshot=args.snapshot), message_id)
+            body = read_inventory_source(Path(address), size, sha256, snapshot=args.snapshot)
+            cited = cites_gmail_id(body, message_id)
         if not cited:
             raise ValueError("Цитируемый отчёт задачи не содержит идентификатор письма")
         print(json.dumps(gmail_receipt(message_id), ensure_ascii=False))

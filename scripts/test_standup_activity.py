@@ -172,6 +172,78 @@ def test_product_receipt_includes_old_task_and_validates_actual_proof(runtime):
         activity.collect(NOW, 'UTC')
 
 
+def test_appended_receipts_keep_versions_and_window_boundaries(runtime):
+    directory = task(runtime, 43, NOW - timedelta(days=10))
+    path = directory / "check.md"
+    first = "Первая сверка без завершающего перевода строки".encode()
+    second = first + "\nВторая сверка".encode()
+    latest = second + "\nТретья сверка".encode()
+    path.write_bytes(latest)
+    start = NOW - timedelta(days=1)
+
+    def receipt(raw, at):
+        return {"outcome": {"checked_at": at.isoformat(), "source": str(path),
+                            "sha256": hashlib.sha256(raw).hexdigest()}}
+
+    early = receipt(first, start + timedelta(seconds=1))
+    next_check = receipt(second, NOW)
+    checkpoint = runtime[0] / "state/alpha.json"
+    checkpoint.write_text(json.dumps({"task_news": {"tasks": {"43": {
+        "last_outcome": next_check, "handled_pending": {
+            "first": early, "again": early, "before": receipt(b"stale", start),
+            "after": receipt(b"future", NOW + timedelta(seconds=1)),
+        },
+    }}}}))
+    snapshot = runtime[0] / "snapshot"
+    snapshot.mkdir()
+    inventory = activity.collect(NOW, "UTC", start=start, snapshot=snapshot)
+    observations = {item["primary_source"]: item for item in activity.assessment_units(inventory).values()
+                    if "primary_source" in item}
+    expected = {f"{path}#bytes=0,{len(first)}": (first, early),
+                f"{path}#bytes=0,{len(second)}": (second, next_check), str(path): (latest, None)}
+    assert observations.keys() == expected.keys()
+    for address, (raw, check) in expected.items():
+        unit = observations[address]
+        assert unit["task_id"] == "43"
+        ref, = unit["sources"]
+        assert activity.read_inventory_source(
+            Path(address), ref["bytes"], ref["sha256"], snapshot=snapshot).encode() == raw
+        assert [r["at"] for r in unit.get("checks", [])] == ([check["outcome"]["checked_at"]] if check else [])
+
+    position = runtime[0] / "daily-activity.json"
+    saved = position.read_bytes()
+    for invalid in (b"!" + latest[1:], first[:-1], None):
+        if invalid is None:
+            path.unlink()
+        else:
+            path.write_bytes(invalid)
+        with pytest.raises(ValueError, match="check.md"):
+            activity.collect(NOW, "UTC", start=start, snapshot=snapshot)
+        assert position.read_bytes() == saved
+
+
+def test_large_appended_receipt_keeps_exact_partial_last_part(tmp_path):
+    path = tmp_path / "report.md"
+    early = ("Сверка сделана.\n".encode() * 80000) + "Ранний итог.".encode()
+    assert len(early) > activity.MAX_SOURCE_BYTES
+    latest = early + "\nДальнейшая сверка.".encode()
+    path.write_bytes(latest)
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    sha = hashlib.sha256(early).hexdigest()
+    current, versions = activity.receipt_versions(path, {sha}, snapshot=snapshot)
+    proof = versions[sha]
+    assert proof["source"] == f"{path}#bytes=0,{len(early)}"
+    assert proof["parts"][:-1] == current["parts"][:-1]
+    assert proof["parts"][-1]["bytes"] < current["parts"][-1]["bytes"]
+    assert all(part["bytes"] <= activity.SOURCE_PART_BYTES for part in proof["parts"])
+    assert "".join(activity.large_source_chunks(proof, snapshot)).encode() == early
+    assert "".join(activity.large_source_chunks(current, snapshot)).encode() == latest
+    activity.verify_large_citations(proof, {"Ранний итог."}, snapshot, require_reads=False)
+    with pytest.raises(ValueError, match="Цитата отсутствует"):
+        activity.verify_large_citations(proof, {"Дальнейшая сверка."}, snapshot, require_reads=False)
+
+
 def test_event_only_candidate_uses_all_public_pages_and_never_acknowledges_them(runtime, monkeypatch):
     directory = task(runtime, 1, NOW-timedelta(days=10))
     (directory / 'reviews').mkdir()
@@ -1234,24 +1306,29 @@ def test_large_goal_proof_reads_one_snapshot_and_checks_complete_citations(runti
         activity.validate_citations(citations, unit, snapshot=snapshot, interval_paths=set())
 
 
-def test_large_gmail_id_must_be_whole_across_part_boundaries(runtime, monkeypatch, capsys):
+@pytest.mark.parametrize("appended", [False, True])
+def test_large_gmail_id_must_be_whole_across_part_boundaries(runtime, monkeypatch, capsys, appended):
     root, _ = runtime
     snapshot = root / "snapshot"
     snapshot.mkdir()
     directory = task(runtime, 1)
     path = directory / "report.md"
     boundary = activity.SOURCE_PART_BYTES
-    path.write_bytes(b"x" * (boundary - 4) + b" receipt-ok " + b"y" * activity.MAX_SOURCE_BYTES)
-    ref = activity.source(path, snapshot=snapshot)
+    original = b"x" * (boundary - 4) + b" receipt-ok " + b"y" * activity.MAX_SOURCE_BYTES
+    path.write_bytes(original + (b" late-only" if appended else b""))
+    sha = hashlib.sha256(original).hexdigest()
+    _, versions = activity.receipt_versions(path, {sha}, snapshot=snapshot)
+    ref = versions[sha]
     assert activity.cites_gmail_id_in_parts(ref, snapshot, "receipt-ok")
     assert not activity.cites_gmail_id_in_parts(ref, snapshot, "receipt")
     assert not activity.cites_gmail_id_in_parts(ref, snapshot, "ok")
+    assert not activity.cites_gmail_id_in_parts(ref, snapshot, "late-only")
 
     packet = root / "packet.json"
     catalogue = startup_context.compact_records([{**ref, "id": "0"}])
     packet.write_text(json.dumps({"daily_activity": {"source_catalog": catalogue}}))
     argv = ["standup_activity", "--snapshot", str(snapshot), "--packet", str(packet),
-            "--gmail-receipt", str(directory), str(path), str(ref["bytes"]), ref["sha256"], "receipt-ok"]
+            "--gmail-receipt", str(directory), ref["source"], str(ref["bytes"]), ref["sha256"], "receipt-ok"]
     monkeypatch.setattr(sys, "argv", argv)
     with mock.patch.object(activity, "gmail_receipt", return_value={"receipt": "checked"}) as receipt:
         activity.main()
